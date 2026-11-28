@@ -177,16 +177,23 @@ mod tests {
     #[test]
     fn topmost_toggles() {
         use windows_sys::Win32::Foundation::GetLastError;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
         let _turn = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
         let h = test_window();
-        // The app only pins a shown window.
-        // SAFETY: the window was created by `test_window` on this thread.
-        unsafe { ShowWindow(h as _, SW_SHOWNOACTIVATE) };
+        // The app pins its shown window when the user clicks the pin.
+        show_and_focus(h);
         set_topmost(h, true);
         // SAFETY: reads this thread's last Win32 error, as left by SetWindowPos.
         let err = unsafe { GetLastError() };
         if !is_topmost(h) {
+            // SAFETY: both accept any window handle.
+            let (style, fg) = unsafe {
+                (
+                    GetWindowLongPtrW(h as _, GWL_EXSTYLE),
+                    GetForegroundWindow() as isize == h,
+                )
+            };
+            eprintln!("ex-style {style:#x}, foreground {fg}");
             destroy(h);
             if let Some(why) = no_interactive_desktop() {
                 eprintln!("skipped: no interactive desktop ({why}), z-order can't be set");
