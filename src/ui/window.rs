@@ -118,19 +118,37 @@ mod tests {
         destroy(h);
     }
 
-    /// Whether this process's window station takes user input (false under a service, as on
-    /// some CI runners).
-    fn interactive_desktop() -> bool {
+    /// Why this thread's desktop can't take user input, if it can't: a service's window station,
+    /// or a locked or disconnected session (as on some CI runners).
+    fn no_interactive_desktop() -> Option<String> {
+        use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::System::StationsAndDesktops::{
-            GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
+            CloseDesktop, DESKTOP_READOBJECTS, GetProcessWindowStation, GetThreadDesktop,
+            GetUserObjectInformationW, OpenInputDesktop, UOI_FLAGS, UOI_NAME, USEROBJECTFLAGS,
         };
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         use windows_sys::Win32::UI::WindowsAndMessaging::WSF_VISIBLE;
+        let name = |obj: HANDLE| {
+            let mut buf = [0u16; 256];
+            // SAFETY: `obj` is an open station or desktop handle; the buffer size is in bytes.
+            unsafe {
+                GetUserObjectInformationW(
+                    obj,
+                    UOI_NAME,
+                    buf.as_mut_ptr().cast(),
+                    size_of_val(&buf) as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..len])
+        };
         let mut flags = USEROBJECTFLAGS {
             fInherit: 0,
             fReserved: 0,
             dwFlags: 0,
         };
-        // SAFETY: the station handle is the process's own (not closed); the buffer is sized for it.
+        // SAFETY: the process's own station handle (not closed); the buffer is sized for it.
         let ok = unsafe {
             GetUserObjectInformationW(
                 GetProcessWindowStation(),
@@ -140,7 +158,20 @@ mod tests {
                 std::ptr::null_mut(),
             )
         };
-        ok != 0 && flags.dwFlags & WSF_VISIBLE as u32 != 0
+        if ok == 0 || flags.dwFlags & WSF_VISIBLE as u32 == 0 {
+            return Some("the window station is not interactive".into());
+        }
+        // SAFETY: opens the desktop taking input, read-only; it is closed below.
+        let input = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+        if input.is_null() {
+            return Some("no input desktop (session locked or disconnected)".into());
+        }
+        let input_name = name(input);
+        // SAFETY: `input` was opened above and is closed once.
+        unsafe { CloseDesktop(input) };
+        // SAFETY: this thread's desktop handle; it must not be closed.
+        let own = name(unsafe { GetThreadDesktop(GetCurrentThreadId()) });
+        (own != input_name).then(|| format!("input goes to desktop {input_name}, not {own}"))
     }
 
     #[test]
@@ -157,11 +188,11 @@ mod tests {
         let err = unsafe { GetLastError() };
         if !is_topmost(h) {
             destroy(h);
-            if !interactive_desktop() {
-                eprintln!("skipped: no interactive desktop, z-order can't be set (error {err})");
+            if let Some(why) = no_interactive_desktop() {
+                eprintln!("skipped: no interactive desktop ({why}), z-order can't be set");
                 return;
             }
-            panic!("pinned on top (SetWindowPos error {err})");
+            panic!("pinned on top (SetWindowPos error {err}, interactive desktop)");
         }
         set_topmost(h, false);
         assert!(!is_topmost(h), "unpinned");
