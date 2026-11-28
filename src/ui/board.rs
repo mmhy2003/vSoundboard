@@ -2,13 +2,15 @@ use std::sync::{Arc, LazyLock};
 
 use eframe::egui::{self, Color32, DragAndDrop, RichText, Vec2};
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::dialog::{Dialog, DialogFooter};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Selectable, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Image, ImageFormat, InteractiveElement, IntoElement,
+    AnyElement, AppContext, Context, Entity, Image, ImageFormat, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
     WeakEntity, Window, div, img, px, relative,
 };
@@ -599,24 +601,120 @@ pub fn rename_dialog(app: &mut SoundboardApp, ctx: &egui::Context) {
     if response.should_close() && done.is_none() {
         done = Some(false);
     }
-    match done {
-        None => app.renaming = Some((id, text)),
-        Some(save) => {
-            app.renaming = None;
-            let trimmed = text.trim();
-            if save && !trimmed.is_empty() {
-                if let Some(p) = app.config.pad_mut(id) {
-                    p.name = trimmed.to_string();
-                }
-                app.persist();
+    app.renaming = Some((id, text));
+    if let Some(save) = done {
+        app.finish_rename(save);
+    }
+}
+
+impl SoundboardApp {
+    /// Close the rename dialog; with `save`, a non-empty trimmed name replaces the old one.
+    pub fn finish_rename(&mut self, save: bool) {
+        let Some((id, text)) = self.renaming.take() else {
+            return;
+        };
+        let trimmed = text.trim();
+        if save && !trimmed.is_empty() {
+            if let Some(p) = self.config.pad_mut(id) {
+                p.name = trimmed.to_string();
             }
+            self.persist();
         }
     }
 }
 
+/// The Rename sound dialog: the name field, OK and Cancel.
+pub(super) fn rename_sound_dialog(
+    dialog: Dialog,
+    app: &Entity<SoundboardApp>,
+    input: Option<&Entity<InputState>>,
+) -> Dialog {
+    let (ok, cancel) = (app.clone(), app.clone());
+    dialog
+        .title("Rename sound")
+        .children(input.map(Input::new))
+        .footer(
+            DialogFooter::new()
+                .child(
+                    Button::new("dialog-cancel")
+                        .label("Cancel")
+                        .test_id("dialog-cancel")
+                        .on_click(move |_, _, cx| {
+                            cancel.update(cx, |app, cx| {
+                                app.finish_rename(false);
+                                cx.notify();
+                            })
+                        }),
+                )
+                .child(
+                    Button::new("dialog-ok")
+                        .primary()
+                        .label("OK")
+                        .test_id("dialog-ok")
+                        .on_click(move |_, _, cx| {
+                            ok.update(cx, |app, cx| {
+                                app.finish_rename(true);
+                                cx.notify();
+                            })
+                        }),
+                ),
+        )
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{open, test_app};
     use super::*;
+    use gpui_kit::TestAppContext;
+
+    #[test]
+    fn finish_rename_trims_and_ignores_empty() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = test_app(d.path());
+        app.add_files(vec![d.path().join("a.wav")]);
+        let id = app.config.pads()[0].id;
+
+        app.renaming = Some((id, "  Horn  ".into()));
+        app.finish_rename(true);
+        assert_eq!(app.renaming, None);
+        assert_eq!(app.config.pad(id).unwrap().name, "Horn");
+        let saved = crate::config::load(&app.config_path).into_config();
+        assert_eq!(saved.pads()[0].name, "Horn", "saved");
+
+        app.renaming = Some((id, "   ".into()));
+        app.finish_rename(true);
+        assert_eq!(app.renaming, None);
+        assert_eq!(
+            app.config.pad(id).unwrap().name,
+            "Horn",
+            "an empty name keeps the old"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn escape_cancels_rename(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = test_app(d.path());
+        app.add_files(vec![d.path().join("a.wav")]);
+        let id = app.config.pads()[0].id;
+        app.renaming = Some((id, "Horn".into()));
+        let (view, cx) = open(cx, app);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).open_dialog,
+                Some(super::super::DialogKind::Rename)
+            )
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.renaming, None);
+            assert_eq!(app.config.pad(id).unwrap().name, "a");
+            assert_eq!(app.open_dialog, None);
+        });
+    }
 
     #[test]
     fn drop_marker_side_matches_where_the_pad_lands() {

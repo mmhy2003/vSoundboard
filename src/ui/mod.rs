@@ -17,11 +17,12 @@ use std::time::Duration;
 
 use eframe::egui;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, Context, Div, ExternalPaths, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, Styled, Window, div,
+    App, AppContext, Context, Div, Entity, ExternalPaths, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Styled, Window, div, px,
 };
 
 use crate::audio::engine::{EngineCommand, EngineEvent, EngineHandle};
@@ -89,12 +90,24 @@ pub struct SoundboardApp {
     pub hwnd: Option<isize>,
     /// Index of the pad being dragged to a new place, while a drag is under way.
     pub drag_from: Option<usize>,
+    /// The GPUI Kit dialog on screen, kept in step with `wanted_dialog`.
+    pub open_dialog: Option<DialogKind>,
 }
 
 /// GPUI Kit controls with their own state (sliders, selects, inputs), made once per window.
 pub struct Widgets {
     /// Focus for the board itself, so it hears Esc during a pad drag.
     focus: FocusHandle,
+    /// The name field of the open Rename sound / group dialog.
+    name_input: Option<Entity<InputState>>,
+}
+
+/// The dialogs the window can show, one at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DialogKind {
+    // Priority order when several are wanted: Capture > Rename > Group > Update.
+    Rename,
+    Group,
 }
 
 /// A stable id for UI tests to find an element by; does nothing outside tests.
@@ -200,6 +213,7 @@ impl SoundboardApp {
             widgets: None,
             hwnd: None,
             drag_from: None,
+            open_dialog: None,
         }
     }
 
@@ -207,7 +221,117 @@ impl SoundboardApp {
     pub fn init_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        self.widgets = Some(Widgets { focus });
+        self.widgets = Some(Widgets {
+            focus,
+            name_input: None,
+        });
+    }
+
+    /// The dialog the state asks for, in priority order Capture > Rename > Group > Update.
+    pub fn wanted_dialog(&self) -> Option<DialogKind> {
+        if self.renaming.is_some() {
+            Some(DialogKind::Rename)
+        } else if self.group_dialog.is_some() {
+            Some(DialogKind::Group)
+        } else {
+            None
+        }
+    }
+
+    /// Esc, overlay click or ✕: the same as Cancel.
+    pub fn dialog_dismissed(&mut self, kind: DialogKind) {
+        match kind {
+            DialogKind::Rename => self.finish_rename(false),
+            DialogKind::Group => self.group_dialog = None,
+        }
+    }
+
+    /// OK, from the button or Enter in the name field.
+    fn dialog_confirmed(&mut self, kind: DialogKind) {
+        match kind {
+            DialogKind::Rename => self.finish_rename(true),
+            DialogKind::Group => match self.group_dialog {
+                Some(GroupDialog::Delete { .. }) => self.confirm_delete_group(true),
+                Some(_) => self.submit_group_name(),
+                None => {}
+            },
+        }
+    }
+
+    /// Open/close GPUI Kit dialogs so that `open_dialog == wanted_dialog()`.
+    fn sync_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = self.wanted_dialog();
+        if wanted == self.open_dialog {
+            return;
+        }
+        if self.open_dialog.take().is_some() {
+            window.close_dialog(cx);
+        }
+        let Some(widgets) = self.widgets.as_mut() else {
+            return;
+        };
+        widgets.name_input = None;
+        let Some(kind) = wanted else {
+            return;
+        };
+        let initial = match (kind, &self.group_dialog) {
+            (DialogKind::Rename, _) => self.renaming.as_ref().map(|(_, t)| t.clone()),
+            (DialogKind::Group, Some(GroupDialog::New { text, .. }))
+            | (DialogKind::Group, Some(GroupDialog::Rename { text, .. })) => Some(text.clone()),
+            (DialogKind::Group, _) => None,
+        };
+        let input = initial.map(|text| {
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+            cx.subscribe_in(&input, window, move |app, input, e: &InputEvent, _, cx| {
+                match e {
+                    InputEvent::Change => {
+                        let value = input.read(cx).value().to_string();
+                        match kind {
+                            DialogKind::Rename => {
+                                if let Some((_, text)) = app.renaming.as_mut() {
+                                    *text = value;
+                                }
+                            }
+                            DialogKind::Group => app.set_group_dialog_text(value),
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => app.dialog_confirmed(kind),
+                    _ => {}
+                }
+                cx.notify();
+            })
+            .detach();
+            input
+        });
+        widgets.name_input = input.clone();
+
+        let entity = cx.entity();
+        let field = input.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let closed = entity.clone();
+            let dialog = dialog
+                .w(px(420.))
+                // Enter in the field already confirms (InputEvent::PressEnter); the dialog
+                // itself closes when the state no longer wants it.
+                .on_ok(|_, _, _| false)
+                .on_close(move |_, _, cx| {
+                    closed.update(cx, |app, cx| {
+                        if app.wanted_dialog() == Some(kind) {
+                            app.dialog_dismissed(kind);
+                        }
+                        app.open_dialog = None;
+                        cx.notify();
+                    })
+                });
+            match kind {
+                DialogKind::Rename => board::rename_sound_dialog(dialog, &entity, field.as_ref()),
+                DialogKind::Group => groups::group_dialog(dialog, &entity, field.as_ref(), cx),
+            }
+        });
+        if let Some(input) = input {
+            input.update(cx, |s, cx| s.focus(window, cx));
+        }
+        self.open_dialog = Some(kind);
     }
 
     /// The board's own focus, once the view is in a window.
@@ -565,6 +689,10 @@ impl Render for SoundboardApp {
             }))
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_2().border_color(ring))
             .child(board::title_bar(self, cx));
+        if self.wanted_dialog() != self.open_dialog {
+            let e = cx.entity();
+            window.defer(cx, move |w, cx| e.update(cx, |a, cx| a.sync_dialog(w, cx)));
+        }
         match self.screen {
             Screen::Board => root
                 .child(groups::tab_row(self, cx))
@@ -664,6 +792,20 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("pad-1").is_none(), "no pad is drawn");
         assert!(cx.debug_bounds("empty-hint").is_some(), "the hint is drawn");
+    }
+
+    #[test]
+    fn wanted_dialog_priority() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        assert_eq!(app.wanted_dialog(), None);
+        app.group_dialog = Some(GroupDialog::New {
+            text: String::new(),
+            error: None,
+        });
+        assert_eq!(app.wanted_dialog(), Some(DialogKind::Group));
+        app.renaming = Some((1, "a".into()));
+        assert_eq!(app.wanted_dialog(), Some(DialogKind::Rename));
     }
 
     #[test]
