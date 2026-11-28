@@ -98,6 +98,8 @@ pub struct SoundboardApp {
 pub struct Widgets {
     /// Focus for the board itself, so it hears Esc during a pad drag.
     focus: FocusHandle,
+    /// Focus for the shortcut capture dialog, so it hears the keys pressed.
+    capture_focus: FocusHandle,
     /// The name field of the open Rename sound / group dialog.
     name_input: Option<Entity<InputState>>,
     /// The bottom bar's Sounds and Mic volume sliders.
@@ -121,6 +123,7 @@ pub enum Gain {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DialogKind {
     // Priority order when several are wanted: Capture > Rename > Group > Update.
+    Capture,
     Rename,
     Group,
 }
@@ -241,6 +244,7 @@ impl SoundboardApp {
         let monitor = self.gain_slider(Gain::Monitor, self.config.volumes.monitor, cx);
         self.widgets = Some(Widgets {
             focus,
+            capture_focus: cx.focus_handle(),
             name_input: None,
             sounds,
             mic,
@@ -278,7 +282,9 @@ impl SoundboardApp {
 
     /// The dialog the state asks for, in priority order Capture > Rename > Group > Update.
     pub fn wanted_dialog(&self) -> Option<DialogKind> {
-        if self.renaming.is_some() {
+        if self.capture.is_some() {
+            Some(DialogKind::Capture)
+        } else if self.renaming.is_some() {
             Some(DialogKind::Rename)
         } else if self.group_dialog.is_some() {
             Some(DialogKind::Group)
@@ -290,6 +296,7 @@ impl SoundboardApp {
     /// Esc, overlay click or ✕: the same as Cancel.
     pub fn dialog_dismissed(&mut self, kind: DialogKind) {
         match kind {
+            DialogKind::Capture => self.cancel_capture(),
             DialogKind::Rename => self.finish_rename(false),
             DialogKind::Group => self.group_dialog = None,
         }
@@ -298,6 +305,8 @@ impl SoundboardApp {
     /// OK, from the button or Enter in the name field.
     fn dialog_confirmed(&mut self, kind: DialogKind) {
         match kind {
+            // The capture dialog saves on a key press, never on OK.
+            DialogKind::Capture => {}
             DialogKind::Rename => self.finish_rename(true),
             DialogKind::Group => match self.group_dialog {
                 Some(GroupDialog::Delete { .. }) => self.confirm_delete_group(true),
@@ -327,7 +336,7 @@ impl SoundboardApp {
             (DialogKind::Rename, _) => self.renaming.as_ref().map(|(_, t)| t.clone()),
             (DialogKind::Group, Some(GroupDialog::New { text, .. }))
             | (DialogKind::Group, Some(GroupDialog::Rename { text, .. })) => Some(text.clone()),
-            (DialogKind::Group, _) => None,
+            (DialogKind::Group, _) | (DialogKind::Capture, _) => None,
         };
         let input = initial.map(|text| {
             let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
@@ -342,6 +351,7 @@ impl SoundboardApp {
                                 }
                             }
                             DialogKind::Group => app.set_group_dialog_text(value),
+                            DialogKind::Capture => {}
                         }
                     }
                     InputEvent::PressEnter { .. } => app.dialog_confirmed(kind),
@@ -354,8 +364,10 @@ impl SoundboardApp {
         });
         widgets.name_input = input.clone();
 
+        let capture_focus = widgets.capture_focus.clone();
         let entity = cx.entity();
         let field = input.clone();
+        let keys = capture_focus.clone();
         window.open_dialog(cx, move |dialog, _, cx| {
             let closed = entity.clone();
             let dialog = dialog
@@ -373,12 +385,15 @@ impl SoundboardApp {
                     })
                 });
             match kind {
+                DialogKind::Capture => capture::capture_dialog(dialog, &entity, Some(&keys), cx),
                 DialogKind::Rename => board::rename_sound_dialog(dialog, &entity, field.as_ref()),
                 DialogKind::Group => groups::group_dialog(dialog, &entity, field.as_ref(), cx),
             }
         });
         if let Some(input) = input {
             input.update(cx, |s, cx| s.focus(window, cx));
+        } else if kind == DialogKind::Capture {
+            window.focus(&capture_focus, cx);
         }
         self.open_dialog = Some(kind);
     }
@@ -863,6 +878,8 @@ mod tests {
         assert_eq!(app.wanted_dialog(), Some(DialogKind::Group));
         app.renaming = Some((1, "a".into()));
         assert_eq!(app.wanted_dialog(), Some(DialogKind::Rename));
+        app.start_capture(HotkeyAction::Stop);
+        assert_eq!(app.wanted_dialog(), Some(DialogKind::Capture));
     }
 
     #[test]
