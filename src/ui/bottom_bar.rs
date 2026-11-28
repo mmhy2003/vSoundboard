@@ -1,12 +1,11 @@
 use std::time::Duration;
 
-use eframe::egui;
 use gpui_kit::component::button::{Button, ButtonGroup};
 use gpui_kit::component::slider::{Slider, SliderState};
 use gpui_kit::component::{ActiveTheme, Selectable, h_flex, v_flex};
 use gpui_kit::{Context, Entity, IntoElement, ParentElement, Styled, div, px, relative};
 
-use super::{Gain, SoundboardApp, TestId, format_time, keycap, progress};
+use super::{SoundboardApp, TestId, format_time, keycap, progress};
 use crate::audio::engine::EngineCommand;
 use crate::config::RoutingMode;
 use crate::hotkeys;
@@ -124,66 +123,6 @@ fn volume(label: &'static str, state: &Entity<SliderState>) -> impl IntoElement 
         .text_sm()
         .child(label)
         .child(div().w(px(90.)).child(Slider::new(state)))
-}
-
-pub fn show(app: &mut SoundboardApp, ui: &mut egui::Ui) {
-    egui::Panel::bottom("bottom_bar").show(ui, |ui| {
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            now_playing(app, ui);
-            ui.separator();
-
-            let stop_label = match app.config.stop_hotkey.as_deref().and_then(hotkeys::parse) {
-                Some(hk) => format!("■ Stop ({})", hotkeys::label(hk)),
-                None => "■ Stop".to_string(),
-            };
-            if ui.button(stop_label).clicked() {
-                app.engine.send(EngineCommand::Stop);
-            }
-            ui.separator();
-
-            let mut sounds = app.config.volumes.sounds;
-            let (changed, done) = volume_slider(ui, "Sounds", &mut sounds);
-            if changed {
-                app.set_gain(Gain::Sounds, sounds);
-            }
-            if done {
-                app.persist();
-            }
-            let mut mic = app.config.volumes.mic;
-            let (changed, done) = volume_slider(ui, "Mic", &mut mic);
-            if changed {
-                app.set_gain(Gain::Mic, mic);
-            }
-            if done {
-                app.persist();
-            }
-            ui.separator();
-
-            let mut mode = app.config.mode;
-            ui.selectable_value(&mut mode, RoutingMode::Normal, "Normal");
-            ui.selectable_value(&mut mode, RoutingMode::GoLive, "Go Live")
-                .on_hover_text(GO_LIVE_TIP);
-            if mode != app.config.mode {
-                app.set_mode(mode);
-            }
-        });
-        ui.add_space(4.0);
-    });
-}
-
-fn now_playing(app: &SoundboardApp, ui: &mut egui::Ui) {
-    ui.label(playing_now(app).0);
-}
-
-/// Returns (changed, finished): finished is true when a drag ends or a click/keyboard change lands.
-fn volume_slider(ui: &mut egui::Ui, label: &str, value: &mut f32) -> (bool, bool) {
-    ui.label(label);
-    let r = ui.add(egui::Slider::new(value, 0.0..=1.0).show_value(false));
-    (
-        r.changed(),
-        r.drag_stopped() || (r.changed() && !r.dragged()),
-    )
 }
 
 #[cfg(test)]

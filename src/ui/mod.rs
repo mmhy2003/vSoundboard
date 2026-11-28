@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
+use futures::{FutureExt, StreamExt};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme, WindowExt, v_flex};
@@ -27,9 +27,11 @@ use gpui_kit::{
 
 use crate::audio::engine::{EngineCommand, EngineEvent, EngineHandle};
 use crate::audio::player::PlayerEvent;
-use crate::config::{self, Config, RoutingMode};
+use crate::config::{self, Config, RoutingMode, ThemeChoice};
 use crate::hotkeys::{HotkeyAction, HotkeyRegistry};
 use crate::tray::{self, TrayRequests};
+use crate::update::worker::UpdateState;
+use update_dialog::{Handoff, UpdateTick};
 
 pub use capture::Capture;
 pub use groups::GroupDialog;
@@ -68,10 +70,8 @@ pub struct SoundboardApp {
     pub tray: Option<tray_icon::TrayIcon>,
     pub tray_requests: Arc<TrayRequests>,
     quitting: bool,
-    /// Frames left in which to hide the window (start hidden in the tray).
-    pub hide_frames: u8,
-    /// The window was started off-screen (hidden start) and needs a real position when shown.
-    pub parked_offscreen: bool,
+    /// `shutdown` has run (it is reached both from closing the window and from quitting).
+    shut_down: bool,
     /// Set when the settings file couldn't be read; nothing is saved so it isn't overwritten.
     pub read_only: bool,
     /// Background update checker (None in tests).
@@ -173,11 +173,47 @@ pub fn engine_pads(cfg: &Config) -> Vec<(u64, PathBuf, f32)> {
         .collect()
 }
 
-pub fn window_level(always_on_top: bool) -> egui::WindowLevel {
-    if always_on_top {
-        egui::WindowLevel::AlwaysOnTop
+/// Wakes the UI from another thread (engine, updater, tray); the window's task reads it.
+pub type Wake = futures::channel::mpsc::UnboundedSender<()>;
+pub type WakeRx = futures::channel::mpsc::UnboundedReceiver<()>;
+
+pub fn wake_channel() -> (Wake, WakeRx) {
+    futures::channel::mpsc::unbounded()
+}
+
+/// The callback the engine and the updater call to wake the UI.
+pub fn waker(wake: &Wake) -> Arc<dyn Fn() + Send + Sync> {
+    let wake = wake.clone();
+    Arc::new(move || {
+        let _ = wake.unbounded_send(());
+    })
+}
+
+/// How often to refresh without a wake-up; None = only on wake-ups.
+pub fn refresh_interval(playing: bool, checking: bool, transferring: bool) -> Option<Duration> {
+    if transferring {
+        // A download running or the installer handoff waiting.
+        Some(Duration::from_millis(100))
+    } else if playing || checking {
+        Some(Duration::from_millis(200))
     } else {
-        egui::WindowLevel::Normal
+        None
+    }
+}
+
+/// What the window's close button does.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Hide in the tray; shortcuts keep working.
+    Hide,
+    Quit,
+}
+
+pub fn close_action(has_tray: bool, quitting: bool) -> CloseAction {
+    if has_tray && !quitting {
+        CloseAction::Hide
+    } else {
+        CloseAction::Quit
     }
 }
 
@@ -225,8 +261,7 @@ impl SoundboardApp {
             tray: None,
             tray_requests: Arc::default(),
             quitting: false,
-            hide_frames: 0,
-            parked_offscreen: false,
+            shut_down: false,
             read_only: false,
             updater: None,
             can_install: false,
@@ -425,12 +460,8 @@ impl SoundboardApp {
     }
 
     /// Install the tray icon; call on the UI thread.
-    pub fn enable_tray(&mut self, ctx: &egui::Context) {
-        match tray::install(
-            ctx.clone(),
-            self.engine.tx.clone(),
-            self.tray_requests.clone(),
-        ) {
+    pub fn enable_tray(&mut self, wake: Wake) {
+        match tray::install(wake, self.engine.tx.clone(), self.tray_requests.clone()) {
             Ok(icon) => self.tray = Some(icon),
             Err(e) => self.notice = Some(format!("Couldn't add the tray icon: {e}")),
         }
@@ -499,13 +530,6 @@ impl SoundboardApp {
     }
 
     /// Pin the window above other windows (or unpin it); remembered between restarts.
-    pub fn set_always_on_top(&mut self, ctx: &egui::Context, on: bool) {
-        self.config.always_on_top = on;
-        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(window_level(on)));
-        self.persist();
-    }
-
-    /// Pin the GPUI window above other windows (or unpin it); remembered between restarts.
     pub fn pin_window(&mut self, on: bool) {
         self.config.always_on_top = on;
         if let Some(h) = self.hwnd {
@@ -688,72 +712,133 @@ impl SoundboardApp {
     }
 }
 
-impl eframe::App for SoundboardApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
-
-        if self.hide_frames > 0 {
-            self.hide_frames -= 1;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            ctx.request_repaint();
+impl SoundboardApp {
+    /// Wires the window's lifecycle: wake-ups and timed refresh, focus, theme, close to tray
+    /// and quit. Called once from the `open_window` closure.
+    pub fn attach_window(&mut self, wake_rx: WakeRx, window: &mut Window, cx: &mut Context<Self>) {
+        self.init_view(window, cx);
+        self.hwnd = window::hwnd_of(window);
+        if let Some(h) = self.hwnd {
+            window::set_topmost(h, self.config.always_on_top);
         }
-
-        if self.tray_requests.show.swap(false, Ordering::Relaxed) {
-            if std::mem::take(&mut self.parked_offscreen) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                    160.0, 120.0,
-                )));
+        theme::apply(self.config.theme, window, cx);
+        cx.observe_window_activation(window, |app, window, cx| {
+            app.focus_changed(window.is_window_active(), cx)
+        })
+        .detach();
+        cx.observe_window_appearance(window, |app, window, cx| {
+            if app.config.theme == ThemeChoice::System {
+                theme::apply(app.config.theme, window, cx);
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        })
+        .detach();
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            this.update(cx, |app, _| {
+                let close = app.close_requested();
+                if close {
+                    // The window and this view go away before the app quits.
+                    app.shutdown();
+                }
+                close
+            })
+            .unwrap_or(true)
+        });
+        cx.on_app_quit(|app, _| {
+            app.shutdown();
+            async {}
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut rx = wake_rx;
+            loop {
+                let Ok(wait) = this.update(cx, |app, _| app.refresh_wait()) else {
+                    break;
+                };
+                let woke = match wait {
+                    Some(d) => futures::select_biased! {
+                        w = rx.next() => w.is_some(),
+                        _ = cx.background_executor().timer(d).fuse() => true,
+                    },
+                    None => rx.next().await.is_some(),
+                };
+                if !woke {
+                    break;
+                }
+                while rx.try_recv().is_ok() {}
+                if this
+                    .update_in(cx, |app, window, cx| app.tick(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// How long the wake task may sleep before the next refresh.
+    fn refresh_wait(&self) -> Option<Duration> {
+        let state = self.updater.as_ref().map(|w| w.state());
+        refresh_interval(
+            self.playing.is_some(),
+            matches!(state, Some(UpdateState::Checking)),
+            matches!(state, Some(UpdateState::Downloading { .. }))
+                || matches!(self.handoff, Some(Handoff::Waiting(_))),
+        )
+    }
+
+    /// Drain engine events, act on tray requests and the update/handoff state, then redraw.
+    pub fn tick(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.drain_events();
+        if self.tray_requests.show.swap(false, Ordering::Relaxed) {
+            if let Some(h) = self.hwnd {
+                window::show_and_focus(h);
+            }
+            self.visible = true;
+            self.focused = true;
         }
         if self.tray_requests.quit.swap(false, Ordering::Relaxed) {
             self.quitting = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            cx.quit();
         }
-        let (close, focused) =
-            ctx.input(|i| (i.viewport().close_requested(), i.viewport().focused));
-        if self.capture.is_some() && (close || focused == Some(false)) {
+        if self.tick_update() == UpdateTick::Quit {
+            cx.quit();
+        }
+        cx.notify();
+    }
+
+    /// The close button: with a tray icon the window hides (false), otherwise it closes (true).
+    pub fn close_requested(&mut self) -> bool {
+        self.window_focus_lost();
+        match close_action(self.tray.is_some(), self.quitting) {
+            CloseAction::Hide => {
+                if let Some(h) = self.hwnd {
+                    window::hide(h);
+                }
+                self.visible = false;
+                false
+            }
+            CloseAction::Quit => true,
+        }
+    }
+
+    /// The window gained or lost keyboard focus.
+    pub fn focus_changed(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.focused = active;
+        if active {
+            self.visible = true;
+        } else {
             self.window_focus_lost();
         }
-        // With a tray icon, the close button hides the window and shortcuts keep working.
-        if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() && !self.quitting {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
+        cx.notify();
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect()
-        });
-        if !dropped.is_empty() {
-            self.add_files(dropped);
+    /// Store the routing mode, save, and stop the engine; runs once, however the app ends.
+    pub fn shutdown(&mut self) {
+        if std::mem::replace(&mut self.shut_down, true) {
+            return;
         }
-        match self.screen {
-            Screen::Board => {
-                bottom_bar::show(self, ui);
-                board::show(self, ui);
-            }
-            Screen::Settings => settings::show(self, ui),
-        }
-        capture::show(self, ui.ctx());
-        update_dialog::show(self, ui.ctx());
-        board::rename_dialog(self, ui.ctx());
-        groups::dialog(self, ui.ctx());
-        if self.playing.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(200));
-        }
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.config.mode = if self.engine.params.go_live() {
             RoutingMode::GoLive
         } else {
@@ -885,6 +970,54 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("pad-1").is_none(), "no pad is drawn");
         assert!(cx.debug_bounds("empty-hint").is_some(), "the hint is drawn");
+    }
+
+    #[test]
+    fn refresh_interval_cases() {
+        let ms = Duration::from_millis;
+        assert_eq!(refresh_interval(false, false, false), None);
+        assert_eq!(refresh_interval(true, false, false), Some(ms(200)));
+        assert_eq!(refresh_interval(false, true, false), Some(ms(200)));
+        assert_eq!(refresh_interval(true, true, true), Some(ms(100)));
+    }
+
+    #[test]
+    fn close_action_cases() {
+        assert_eq!(close_action(true, false), CloseAction::Hide);
+        assert_eq!(close_action(true, true), CloseAction::Quit);
+        assert_eq!(close_action(false, false), CloseAction::Quit);
+    }
+
+    #[test]
+    fn close_without_tray_allows_close() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.start_capture(HotkeyAction::Stop);
+        assert!(app.close_requested(), "no tray: the window really closes");
+        assert!(app.capture.is_none(), "the capture was cancelled");
+    }
+
+    #[test]
+    fn shutdown_stores_mode() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.engine.params.go_live.store(true, Ordering::Relaxed);
+        app.shutdown();
+        let saved = config::load(&app.config_path).into_config();
+        assert_eq!(saved.mode, RoutingMode::GoLive);
+    }
+
+    #[gpui_kit::test]
+    fn tray_show_request_marks_window_visible(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.visible = false;
+        let requests = app.tray_requests.clone();
+        let (view, cx) = open(cx, app);
+        requests.show.store(true, Ordering::Relaxed);
+        cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+        cx.update(|_, cx| assert!(view.read(cx).visible, "shown again"));
+        assert!(!requests.show.load(Ordering::Relaxed), "request handled");
     }
 
     #[test]

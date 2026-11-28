@@ -9,7 +9,6 @@ description = "A soundboard for Windows that plays sounds into your Discord call
 [dependencies]
 cpal = { version = "0.18.2", features = ["realtime"] }
 crossbeam-channel = "0.5.17"
-eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "system_fonts"] }
 futures = "0.3"
 global-hotkey = "0.9.0"
 # Pinned exactly: each release may pin a different GPUI snapshot, so upgrades are deliberate.

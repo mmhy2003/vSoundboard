@@ -1,4 +1,3 @@
-use eframe::egui;
 use global_hotkey::hotkey::{HotKey, Modifiers};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dialog::{Dialog, DialogFooter};
@@ -67,82 +66,12 @@ fn current(cfg: &mut Config, target: HotkeyAction) -> Option<String> {
     slot(cfg, target).and_then(|s| s.clone())
 }
 
-enum Outcome {
-    Open,
-    Cancel,
-    Save(Option<HotKey>),
-}
-
 /// Who a shortcut belongs to, for dialog titles.
 pub fn target_name(cfg: &Config, target: HotkeyAction) -> String {
     match target {
         HotkeyAction::PlayPad(id) => cfg.pad(id).map(|p| p.name.clone()).unwrap_or_default(),
         HotkeyAction::Stop => "Stop".into(),
         HotkeyAction::ToggleMode => "Go Live switch".into(),
-    }
-}
-
-pub fn show(app: &mut SoundboardApp, ctx: &egui::Context) {
-    let Some(cap) = app.capture.clone() else {
-        return;
-    };
-    let title = format!(
-        "Press the keys for “{}”",
-        target_name(&app.config, cap.target)
-    );
-
-    // The first non-modifier key press, with whatever modifiers are held, is the combo.
-    let mut outcome = Outcome::Open;
-    ctx.input(|i| {
-        for ev in &i.events {
-            if let egui::Event::Key {
-                key,
-                physical_key,
-                pressed: true,
-                modifiers,
-                ..
-            } = ev
-            {
-                if *key == egui::Key::Escape {
-                    outcome = Outcome::Cancel;
-                } else if let Some(hk) = hotkeys::from_egui(
-                    physical_key.unwrap_or(*key),
-                    *modifiers,
-                    hotkeys::numpad_held_egui(*key),
-                ) {
-                    outcome = Outcome::Save(Some(hk));
-                }
-            }
-        }
-    });
-
-    let response = egui::Modal::new(egui::Id::unique("capture")).show(ctx, |ui| {
-        ui.set_min_width(300.0);
-        ui.heading(&title);
-        ui.add_space(6.0);
-        ui.label("Hold Ctrl, Shift or Alt if you like, then press a key. Esc cancels.");
-        if let Some(err) = &cap.error {
-            ui.add_space(6.0);
-            ui.colored_label(ui.visuals().error_fg_color, err);
-        }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("Clear").clicked() {
-                outcome = Outcome::Save(None);
-            }
-            if ui.button("Cancel").clicked() {
-                outcome = Outcome::Cancel;
-            }
-        });
-    });
-    if response.should_close() && matches!(outcome, Outcome::Open) {
-        outcome = Outcome::Cancel;
-    }
-
-    match outcome {
-        Outcome::Open => {}
-        Outcome::Cancel => app.cancel_capture(),
-        Outcome::Save(pending) => app.save_capture(pending),
     }
 }
 

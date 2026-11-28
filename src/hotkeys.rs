@@ -3,7 +3,6 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 
 use crossbeam_channel::Sender;
-use eframe::egui;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
@@ -392,175 +391,6 @@ pub fn from_keystroke(key: &str, mods: Modifiers, numpad: bool) -> Option<HotKey
     Some(HotKey::new(Some(mods), code))
 }
 
-/// Whether `key` (as egui reported it) is currently held on the numeric keypad.
-#[cfg(windows)]
-pub fn numpad_held_egui(key: egui::Key) -> bool {
-    use egui::Key as N;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-    let vk = match key {
-        N::Num0 => VK_NUMPAD0,
-        N::Num1 => VK_NUMPAD1,
-        N::Num2 => VK_NUMPAD2,
-        N::Num3 => VK_NUMPAD3,
-        N::Num4 => VK_NUMPAD4,
-        N::Num5 => VK_NUMPAD5,
-        N::Num6 => VK_NUMPAD6,
-        N::Num7 => VK_NUMPAD7,
-        N::Num8 => VK_NUMPAD8,
-        N::Num9 => VK_NUMPAD9,
-        N::Plus => VK_ADD,
-        N::Minus => VK_SUBTRACT,
-        N::Slash => VK_DIVIDE,
-        N::Period => VK_DECIMAL,
-        _ => return false,
-    };
-    // SAFETY: GetAsyncKeyState only reads global keyboard state.
-    (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
-}
-
-#[cfg(not(windows))]
-pub fn numpad_held_egui(_key: egui::Key) -> bool {
-    false
-}
-
-fn egui_mods(mods: egui::Modifiers) -> Modifiers {
-    let mut m = Modifiers::empty();
-    if mods.ctrl {
-        m |= Modifiers::CONTROL;
-    }
-    if mods.shift {
-        m |= Modifiers::SHIFT;
-    }
-    if mods.alt {
-        m |= Modifiers::ALT;
-    }
-    m
-}
-
-/// Map a key press captured by egui to a global hotkey; None for keys Windows hotkeys can't use.
-/// `numpad` says whether the key came from the numeric keypad (egui can't tell).
-pub fn from_egui(key: egui::Key, mods: egui::Modifiers, numpad: bool) -> Option<HotKey> {
-    use egui::Key as N;
-    let pad = match key {
-        N::Num0 => Some(Code::Numpad0),
-        N::Num1 => Some(Code::Numpad1),
-        N::Num2 => Some(Code::Numpad2),
-        N::Num3 => Some(Code::Numpad3),
-        N::Num4 => Some(Code::Numpad4),
-        N::Num5 => Some(Code::Numpad5),
-        N::Num6 => Some(Code::Numpad6),
-        N::Num7 => Some(Code::Numpad7),
-        N::Num8 => Some(Code::Numpad8),
-        N::Num9 => Some(Code::Numpad9),
-        N::Plus => Some(Code::NumpadAdd),
-        N::Minus => Some(Code::NumpadSubtract),
-        N::Slash => Some(Code::NumpadDivide),
-        N::Period => Some(Code::NumpadDecimal),
-        _ => None,
-    };
-    if numpad && let Some(code) = pad {
-        return Some(HotKey::new(Some(egui_mods(mods)), code));
-    }
-    use egui::Key as K;
-    let code = match key {
-        K::A => Code::KeyA,
-        K::B => Code::KeyB,
-        K::C => Code::KeyC,
-        K::D => Code::KeyD,
-        K::E => Code::KeyE,
-        K::F => Code::KeyF,
-        K::G => Code::KeyG,
-        K::H => Code::KeyH,
-        K::I => Code::KeyI,
-        K::J => Code::KeyJ,
-        K::K => Code::KeyK,
-        K::L => Code::KeyL,
-        K::M => Code::KeyM,
-        K::N => Code::KeyN,
-        K::O => Code::KeyO,
-        K::P => Code::KeyP,
-        K::Q => Code::KeyQ,
-        K::R => Code::KeyR,
-        K::S => Code::KeyS,
-        K::T => Code::KeyT,
-        K::U => Code::KeyU,
-        K::V => Code::KeyV,
-        K::W => Code::KeyW,
-        K::X => Code::KeyX,
-        K::Y => Code::KeyY,
-        K::Z => Code::KeyZ,
-        // egui doesn't tell numpad digits apart from the top row.
-        K::Num0 => Code::Digit0,
-        K::Num1 => Code::Digit1,
-        K::Num2 => Code::Digit2,
-        K::Num3 => Code::Digit3,
-        K::Num4 => Code::Digit4,
-        K::Num5 => Code::Digit5,
-        K::Num6 => Code::Digit6,
-        K::Num7 => Code::Digit7,
-        K::Num8 => Code::Digit8,
-        K::Num9 => Code::Digit9,
-        K::F1 => Code::F1,
-        K::F2 => Code::F2,
-        K::F3 => Code::F3,
-        K::F4 => Code::F4,
-        K::F5 => Code::F5,
-        K::F6 => Code::F6,
-        K::F7 => Code::F7,
-        K::F8 => Code::F8,
-        K::F9 => Code::F9,
-        K::F10 => Code::F10,
-        K::F11 => Code::F11,
-        K::F12 => Code::F12,
-        K::F13 => Code::F13,
-        K::F14 => Code::F14,
-        K::F15 => Code::F15,
-        K::F16 => Code::F16,
-        K::F17 => Code::F17,
-        K::F18 => Code::F18,
-        K::F19 => Code::F19,
-        K::F20 => Code::F20,
-        K::F21 => Code::F21,
-        K::F22 => Code::F22,
-        K::F23 => Code::F23,
-        K::F24 => Code::F24,
-        K::ArrowUp => Code::ArrowUp,
-        K::ArrowDown => Code::ArrowDown,
-        K::ArrowLeft => Code::ArrowLeft,
-        K::ArrowRight => Code::ArrowRight,
-        K::Space => Code::Space,
-        K::Insert => Code::Insert,
-        K::Delete => Code::Delete,
-        K::Home => Code::Home,
-        K::End => Code::End,
-        K::PageUp => Code::PageUp,
-        K::PageDown => Code::PageDown,
-        K::Enter => Code::Enter,
-        K::Backspace => Code::Backspace,
-        K::Tab => Code::Tab,
-        K::Minus => Code::Minus,
-        K::Equals => Code::Equal,
-        K::Comma => Code::Comma,
-        K::Period => Code::Period,
-        K::Slash => Code::Slash,
-        K::Backslash => Code::Backslash,
-        K::Semicolon => Code::Semicolon,
-        K::Quote => Code::Quote,
-        K::Backtick => Code::Backquote,
-        K::OpenBracket => Code::BracketLeft,
-        K::CloseBracket => Code::BracketRight,
-        K::Pause => Code::Pause,
-        K::ScrollLock => Code::ScrollLock,
-        K::PrintScreen => Code::PrintScreen,
-        K::MediaPlayPause => Code::MediaPlayPause,
-        K::MediaStop => Code::MediaStop,
-        K::MediaTrackNext => Code::MediaTrackNext,
-        K::MediaTrackPrevious => Code::MediaTrackPrevious,
-        _ => return None,
-    };
-    Some(HotKey::new(Some(egui_mods(mods)), code))
-}
-
 /// Registers shortcuts with Windows and sends their actions straight to the engine, so they
 /// work while the window is hidden. Must be created on the thread running the window's event loop.
 pub struct HotkeyRegistry {
@@ -798,34 +628,6 @@ mod tests {
     }
 
     #[test]
-    fn from_egui_maps() {
-        assert_eq!(
-            from_egui(egui::Key::Num1, egui::Modifiers::CTRL, false),
-            Some(hk(Some(Modifiers::CONTROL), Code::Digit1))
-        );
-        assert_eq!(
-            from_egui(egui::Key::F9, egui::Modifiers::NONE, false),
-            Some(hk(None, Code::F9))
-        );
-        assert_eq!(
-            from_egui(
-                egui::Key::A,
-                egui::Modifiers::SHIFT | egui::Modifiers::ALT,
-                false
-            ),
-            Some(hk(Some(Modifiers::SHIFT | Modifiers::ALT), Code::KeyA))
-        );
-        assert_eq!(
-            from_egui(egui::Key::Copy, egui::Modifiers::NONE, false),
-            None
-        );
-        assert_eq!(
-            from_egui(egui::Key::ControlLeft, egui::Modifiers::CTRL, false),
-            None
-        );
-    }
-
-    #[test]
     fn bindings_skip_garbage() {
         let mut cfg = cfg_with_pad("Airhorn", "control+Digit1");
         let bad = cfg.add_pad("bad.wav".into());
@@ -865,34 +667,6 @@ mod tests {
         first.suspend();
         assert!(second.sync(&cfg).is_empty());
         second.suspend();
-    }
-
-    #[test]
-    fn from_egui_numpad_keys() {
-        assert_eq!(
-            from_egui(egui::Key::Num1, egui::Modifiers::CTRL, true),
-            Some(hk(Some(Modifiers::CONTROL), Code::Numpad1))
-        );
-        assert_eq!(
-            from_egui(egui::Key::Num0, egui::Modifiers::NONE, true),
-            Some(hk(None, Code::Numpad0))
-        );
-        assert_eq!(
-            from_egui(egui::Key::Plus, egui::Modifiers::NONE, true),
-            Some(hk(None, Code::NumpadAdd))
-        );
-        assert_eq!(
-            from_egui(egui::Key::Minus, egui::Modifiers::NONE, true),
-            Some(hk(None, Code::NumpadSubtract))
-        );
-        assert_eq!(
-            from_egui(egui::Key::Slash, egui::Modifiers::NONE, true),
-            Some(hk(None, Code::NumpadDivide))
-        );
-        assert_eq!(
-            from_egui(egui::Key::Period, egui::Modifiers::NONE, true),
-            Some(hk(None, Code::NumpadDecimal))
-        );
     }
 
     #[test]
