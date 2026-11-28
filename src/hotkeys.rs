@@ -245,6 +245,63 @@ pub fn numpad_held(_key: &str) -> bool {
     false
 }
 
+/// Keys GPUI never reports as a key press on Windows, by virtual-key code; the capture dialog
+/// polls them instead.
+const POLLED_KEYS: [(u16, Code); 7] = {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    [
+        (VK_PAUSE, Code::Pause),
+        (VK_SCROLL, Code::ScrollLock),
+        (VK_SNAPSHOT, Code::PrintScreen),
+        (VK_MEDIA_PLAY_PAUSE, Code::MediaPlayPause),
+        (VK_MEDIA_STOP, Code::MediaStop),
+        (VK_MEDIA_NEXT_TRACK, Code::MediaTrackNext),
+        (VK_MEDIA_PREV_TRACK, Code::MediaTrackPrevious),
+    ]
+};
+
+/// The shortcut key for a polled virtual-key code; None for every other key.
+pub fn polled_code(vk: u16) -> Option<Code> {
+    POLLED_KEYS.iter().find(|(v, _)| *v == vk).map(|(_, c)| *c)
+}
+
+/// The first polled key that is held down right now, if any.
+#[cfg(windows)]
+pub fn polled_key_down() -> Option<Code> {
+    POLLED_KEYS
+        .iter()
+        .find(|(vk, _)| async_key_down(*vk))
+        .map(|(_, c)| *c)
+}
+
+#[cfg(not(windows))]
+pub fn polled_key_down() -> Option<Code> {
+    None
+}
+
+/// Ctrl, Shift and Alt as held right now.
+#[cfg(windows)]
+pub fn held_modifiers() -> Modifiers {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_SHIFT};
+    let mut mods = Modifiers::empty();
+    mods.set(Modifiers::CONTROL, async_key_down(VK_CONTROL));
+    mods.set(Modifiers::SHIFT, async_key_down(VK_SHIFT));
+    mods.set(Modifiers::ALT, async_key_down(VK_MENU));
+    mods
+}
+
+#[cfg(not(windows))]
+pub fn held_modifiers() -> Modifiers {
+    Modifiers::empty()
+}
+
+#[cfg(windows)]
+fn async_key_down(vk: u16) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // SAFETY: GetAsyncKeyState only reads global keyboard state.
+    (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
+}
+
 /// Map a key press reported by GPUI (`Keystroke::key`, any case) to a global hotkey; None for
 /// keys Windows hotkeys can't use. `numpad` says whether the key came from the numeric keypad.
 /// GPUI reports Shift+digit and Shift+punctuation as the shifted character with shift cleared
@@ -786,6 +843,24 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn polled_code_maps_keys_gpui_never_reports() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        for (vk, code) in [
+            (VK_PAUSE, Code::Pause),
+            (VK_SCROLL, Code::ScrollLock),
+            (VK_SNAPSHOT, Code::PrintScreen),
+            (VK_MEDIA_PLAY_PAUSE, Code::MediaPlayPause),
+            (VK_MEDIA_STOP, Code::MediaStop),
+            (VK_MEDIA_NEXT_TRACK, Code::MediaTrackNext),
+            (VK_MEDIA_PREV_TRACK, Code::MediaTrackPrevious),
+        ] {
+            assert_eq!(polled_code(vk), Some(code), "{code:?}");
+        }
+        assert_eq!(polled_code(VK_F9), None, "GPUI reports F9 itself");
+        assert_eq!(polled_code(VK_A), None);
     }
 
     #[test]

@@ -450,6 +450,7 @@ impl SoundboardApp {
             input.update(cx, |s, cx| s.focus(window, cx));
         } else if kind == DialogKind::Capture {
             window.focus(&capture_focus, cx);
+            capture::poll_while_capturing(window, cx);
         }
         self.open_dialog = Some(kind);
     }
@@ -810,8 +811,13 @@ impl SoundboardApp {
 
     /// The close button: with a tray icon the window hides (false), otherwise it closes (true).
     pub fn close_requested(&mut self) -> bool {
+        self.close_with_tray(self.tray.is_some())
+    }
+
+    /// `close_requested`, with whether there is a tray icon given.
+    fn close_with_tray(&mut self, has_tray: bool) -> bool {
         self.window_focus_lost();
-        match close_action(self.tray.is_some(), self.quitting) {
+        match close_action(has_tray, self.quitting) {
             CloseAction::Hide => {
                 if let Some(h) = self.hwnd {
                     window::hide(h);
@@ -995,6 +1001,21 @@ mod tests {
         app.start_capture(HotkeyAction::Stop);
         assert!(app.close_requested(), "no tray: the window really closes");
         assert!(app.capture.is_none(), "the capture was cancelled");
+    }
+
+    #[test]
+    fn close_with_tray_hides_instead() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.start_capture(HotkeyAction::Stop);
+        assert!(!app.close_with_tray(true), "the window stays open");
+        assert!(!app.visible, "hidden in the tray");
+        assert!(app.capture.is_none(), "the capture was cancelled");
+        app.quitting = true;
+        assert!(
+            app.close_with_tray(true),
+            "quitting from the tray closes it"
+        );
     }
 
     #[test]

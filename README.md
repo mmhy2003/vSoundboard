@@ -59,7 +59,7 @@ It installs just for your user (no administrator rights needed for vSoundboard i
 ## Setup
 
 <p align="center">
-  <img src="docs/images/devices.png" alt="The Devices screen: microphone, virtual mic and headphones dropdowns with their status, shortcuts, the System / Light / Dark theme picker, Start with Windows, updates and Discord setup tips" width="720">
+  <img src="docs/images/devices.png" alt="The Devices screen: microphone, virtual mic and headphones dropdowns with their status, shortcuts, Start with Windows, updates and Discord setup tips" width="720">
 </p>
 
 1. **VB-Cable:** if you didn't install it with the installer, get it free from https://vb-audio.com/Cable/ and restart your PC.

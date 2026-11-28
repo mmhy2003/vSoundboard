@@ -105,6 +105,12 @@ pub fn auto_install(last_watched: Option<Instant>, now: Instant) -> bool {
     last_watched.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
 }
 
+/// Whether someone is watching the download: its dialog is open in a window on screen. A
+/// window hidden in the tray keeps its dialog until the next render, which may never come.
+pub fn watching_download(dialog_open: bool, visible: bool, state: &UpdateState) -> bool {
+    dialog_open && visible && matches!(state, UpdateState::Downloading { .. })
+}
+
 pub fn current_version() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver")
 }
@@ -201,9 +207,11 @@ impl SoundboardApp {
             }
             return UpdateTick::Nothing;
         }
-        if self.open_dialog == Some(super::DialogKind::Update)
-            && matches!(state, UpdateState::Downloading { .. })
-        {
+        if watching_download(
+            self.open_dialog == Some(super::DialogKind::Update),
+            self.visible,
+            &state,
+        ) {
             self.download_watched = Some(Instant::now());
         }
         if let UpdateState::Ready { update, path } = &state
@@ -557,6 +565,27 @@ pub(super) mod tests {
         // be read as a failure (it would wipe attempted_version and hide a failed install).
         assert_eq!(handoff_step(true, Err(Disconnected)), HandoffStep::Done);
         assert_eq!(handoff_step(true, Err(Empty)), HandoffStep::Done);
+    }
+
+    #[test]
+    fn download_watched_only_on_screen() {
+        let downloading = UpdateState::Downloading {
+            update: Update {
+                version: Version::new(0, 3, 0),
+                url: String::new(),
+                size: 10,
+                sha256: String::new(),
+                page: String::new(),
+            },
+            done: 1,
+        };
+        assert!(watching_download(true, true, &downloading));
+        assert!(
+            !watching_download(true, false, &downloading),
+            "closed to the tray with the dialog still open"
+        );
+        assert!(!watching_download(false, true, &downloading));
+        assert!(!watching_download(true, true, &available(false)));
     }
 
     #[test]

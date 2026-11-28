@@ -1,10 +1,13 @@
-use global_hotkey::hotkey::{HotKey, Modifiers};
+use std::time::Duration;
+
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dialog::{Dialog, DialogFooter};
 use gpui_kit::component::{ActiveTheme, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, Entity, FocusHandle, InteractiveElement, KeyDownEvent, ParentElement, Styled, div,
+    App, Context, Entity, FocusHandle, InteractiveElement, KeyDownEvent, ParentElement, Styled,
+    Window, div,
 };
 
 use super::{SoundboardApp, TestId};
@@ -18,6 +21,9 @@ pub struct Capture {
     /// The combo to save; `None` means clear the shortcut.
     pub pending: Option<HotKey>,
     pub error: Option<String>,
+    /// The polled key (see `hotkeys::polled_key_down`) held at the last poll, so holding it
+    /// down counts once.
+    pub polled_held: Option<Code>,
 }
 
 impl Capture {
@@ -26,9 +32,13 @@ impl Capture {
             target,
             pending: None,
             error: None,
+            polled_held: None,
         }
     }
 }
+
+/// How often the open capture dialog polls the keys GPUI doesn't report.
+pub const POLL_INTERVAL: Duration = Duration::from_millis(30);
 
 fn slot(cfg: &mut Config, target: HotkeyAction) -> Option<&mut Option<String>> {
     match target {
@@ -140,6 +150,47 @@ impl SoundboardApp {
             self.save_capture(Some(hk));
         }
     }
+
+    /// A poll of the keys GPUI doesn't report (Pause, Scroll Lock, Print Screen, media keys):
+    /// a key that just went down is saved with the held modifiers. Returns whether anything
+    /// shown changed.
+    pub fn capture_polled(&mut self, down: Option<Code>, mods: Modifiers) -> bool {
+        let Some(cap) = self.capture.as_mut() else {
+            return false;
+        };
+        let was = std::mem::replace(&mut cap.polled_held, down);
+        match down {
+            Some(code) if was != down => {
+                self.save_capture(Some(HotKey::new(Some(mods), code)));
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Polls the keys GPUI doesn't report while the capture dialog is open; ends with it.
+pub(super) fn poll_while_capturing(window: &mut Window, cx: &mut Context<SoundboardApp>) {
+    cx.spawn_in(window, async move |this, cx| {
+        loop {
+            cx.background_executor().timer(POLL_INTERVAL).await;
+            let open = this.update(cx, |app, cx| {
+                if app.capture.is_none() {
+                    return false;
+                }
+                if app.focused
+                    && app.capture_polled(hotkeys::polled_key_down(), hotkeys::held_modifiers())
+                {
+                    cx.notify();
+                }
+                true
+            });
+            if !matches!(open, Ok(true)) {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 /// The shortcut capture dialog as it stands now.
@@ -355,6 +406,56 @@ mod tests {
         app.capture_key("capslock", Modifiers::empty(), false);
         assert_eq!(app.capture, before);
         assert_eq!(app.capture.unwrap().error, None);
+    }
+
+    #[test]
+    fn capture_polled_saves_key_gpui_never_reports() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app_with_pad(d.path());
+        app.start_capture(HotkeyAction::PlayPad(1));
+        assert!(
+            !app.capture_polled(None, Modifiers::empty()),
+            "nothing held"
+        );
+        assert!(app.capture_polled(Some(Code::MediaPlayPause), Modifiers::CONTROL));
+        assert_eq!(
+            app.config.pad(1).unwrap().hotkey.as_deref(),
+            Some("control+MediaPlayPause")
+        );
+        assert_eq!(app.capture, None);
+    }
+
+    #[test]
+    fn capture_polled_counts_a_held_key_once() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app_with_pad(d.path());
+        app.config.stop_hotkey = Some("Pause".into());
+        app.start_capture(HotkeyAction::PlayPad(1));
+        assert!(app.capture_polled(Some(Code::Pause), Modifiers::empty()));
+        let cap = app
+            .capture
+            .clone()
+            .expect("the conflict keeps the dialog open");
+        assert_eq!(cap.error.as_deref(), Some("Pause is already used by Stop."));
+        app.capture.as_mut().unwrap().error = None;
+        assert!(
+            !app.capture_polled(Some(Code::Pause), Modifiers::empty()),
+            "still held: not tried again"
+        );
+        assert_eq!(app.capture.as_ref().unwrap().error, None);
+        assert!(!app.capture_polled(None, Modifiers::empty()), "released");
+        assert!(
+            app.capture_polled(Some(Code::Pause), Modifiers::empty()),
+            "pressed again"
+        );
+    }
+
+    #[test]
+    fn capture_polled_without_dialog_does_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app_with_pad(d.path());
+        assert!(!app.capture_polled(Some(Code::Pause), Modifiers::empty()));
+        assert_eq!(app.config.pad(1).unwrap().hotkey, None);
     }
 
     #[test]
