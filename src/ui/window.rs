@@ -118,12 +118,51 @@ mod tests {
         destroy(h);
     }
 
+    /// Whether this process's window station takes user input (false under a service, as on
+    /// some CI runners).
+    fn interactive_desktop() -> bool {
+        use windows_sys::Win32::System::StationsAndDesktops::{
+            GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::WSF_VISIBLE;
+        let mut flags = USEROBJECTFLAGS {
+            fInherit: 0,
+            fReserved: 0,
+            dwFlags: 0,
+        };
+        // SAFETY: the station handle is the process's own (not closed); the buffer is sized for it.
+        let ok = unsafe {
+            GetUserObjectInformationW(
+                GetProcessWindowStation(),
+                UOI_FLAGS,
+                (&raw mut flags).cast(),
+                size_of::<USEROBJECTFLAGS>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        ok != 0 && flags.dwFlags & WSF_VISIBLE as u32 != 0
+    }
+
     #[test]
     fn topmost_toggles() {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
         let _turn = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
         let h = test_window();
+        // The app only pins a shown window.
+        // SAFETY: the window was created by `test_window` on this thread.
+        unsafe { ShowWindow(h as _, SW_SHOWNOACTIVATE) };
         set_topmost(h, true);
-        assert!(is_topmost(h), "pinned on top");
+        // SAFETY: reads this thread's last Win32 error, as left by SetWindowPos.
+        let err = unsafe { GetLastError() };
+        if !is_topmost(h) {
+            destroy(h);
+            if !interactive_desktop() {
+                eprintln!("skipped: no interactive desktop, z-order can't be set (error {err})");
+                return;
+            }
+            panic!("pinned on top (SetWindowPos error {err})");
+        }
         set_topmost(h, false);
         assert!(!is_topmost(h), "unpinned");
         destroy(h);

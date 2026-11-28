@@ -33,6 +33,8 @@ gpui-kit = { version = "=0.11.0", features = ["test-support"] }
 hound = "3.5.1"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 tempfile = "3.27.0"
+# The window tests check for an interactive desktop.
+windows-sys = { version = "0.61", features = ["Win32_System_StationsAndDesktops"] }
 
 # The drift tests simulate an hour of audio; unoptimized they take a minute.
 [profile.test]
