@@ -345,6 +345,16 @@ impl SoundboardApp {
         self.refresh_hotkeys();
     }
 
+    /// Change a pad's volume while its slider moves; saving waits for the drag to end.
+    pub fn set_pad_volume(&mut self, id: u64, vol: f32) {
+        if let Some(p) = self.config.pad_mut(id) {
+            p.volume = vol;
+        }
+        if self.playing == Some(id) {
+            self.engine.params.pad_gain.store(vol);
+        }
+    }
+
     pub fn remove_pad(&mut self, id: u64) {
         if self.playing == Some(id) {
             self.engine.send(EngineCommand::Stop);
@@ -557,6 +567,7 @@ impl Render for SoundboardApp {
             .child(board::title_bar(self, cx));
         match self.screen {
             Screen::Board => root
+                .child(groups::tab_row(self, cx))
                 .children(board::notice(self, cx))
                 .child(board::grid(self, window, cx)),
             // The device cards go under the header (step 11).
@@ -653,6 +664,20 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("pad-1").is_none(), "no pad is drawn");
         assert!(cx.debug_bounds("empty-hint").is_some(), "the hint is drawn");
+    }
+
+    #[test]
+    fn set_pad_volume_updates_playing_gain() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.add_files(vec![d.path().join("a.wav")]);
+        let id = app.config.pads()[0].id;
+        app.playing = Some(id);
+        app.set_pad_volume(id, 0.25);
+        assert_eq!(app.engine.params.pad_gain.load(), 0.25);
+        assert_eq!(app.config.pad(id).unwrap().volume, 0.25);
+        let saved = config::load(&app.config_path).into_config();
+        assert_eq!(saved.pads()[0].volume, 1.0, "not saved until the drag ends");
     }
 
     #[test]

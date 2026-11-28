@@ -2,13 +2,15 @@ use std::sync::{Arc, LazyLock};
 
 use eframe::egui::{self, Color32, DragAndDrop, RichText, Vec2};
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Selectable, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext, Context, Image, ImageFormat, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, img, px,
-    relative,
+    MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    WeakEntity, Window, div, img, px, relative,
 };
 
 use super::{SUPPORTED_EXTENSIONS, Screen, SoundboardApp, TestId, grid_columns, keycap, progress};
@@ -217,6 +219,7 @@ fn pad_card(
         line.group_drag_over::<PadDrag>(group.clone(), move |s| s.bg(accent))
     });
     let weak = cx.entity().downgrade();
+    let menu_app = weak.clone();
     let drag = PadDrag {
         id,
         from: index,
@@ -290,7 +293,78 @@ fn pad_card(
             }
             cx.notify();
         }))
+        .context_menu(move |menu, _, cx| pad_menu_gpui(menu, &menu_app, id, cx))
         .into_any_element()
+}
+
+/// The pad's right-click menu: Rename, Set shortcut…, a Volume slider, Remove.
+fn pad_menu_gpui(
+    menu: PopupMenu,
+    app: &WeakEntity<SoundboardApp>,
+    id: u64,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some((name, volume)) = app
+        .read_with(cx, |app, _| {
+            app.config.pad(id).map(|p| (p.name.clone(), p.volume))
+        })
+        .ok()
+        .flatten()
+    else {
+        return menu;
+    };
+    let slider = cx.new(|_| {
+        SliderState::new()
+            .min(0.0)
+            .max(1.0)
+            .step(0.01)
+            .default_value(volume)
+    });
+    // Redraw the menu so the percentage follows the slider.
+    cx.observe(&slider, |_, _, cx| cx.notify()).detach();
+    let _ = app.update(cx, |_, cx| {
+        cx.subscribe(&slider, move |app, _, e: &SliderEvent, cx| {
+            match e {
+                SliderEvent::Change(v) => app.set_pad_volume(id, v.start()),
+                SliderEvent::Release(_) => app.persist(),
+            }
+            cx.notify();
+        })
+        .detach();
+    });
+    let (rename, capture, remove) = (app.clone(), app.clone(), app.clone());
+    menu.item(PopupMenuItem::new("Rename").on_click(move |_, _, cx| {
+        let name = name.clone();
+        let _ = rename.update(cx, |app, cx| {
+            app.renaming = Some((id, name));
+            cx.notify();
+        });
+    }))
+    .item(
+        PopupMenuItem::new("Set shortcut…").on_click(move |_, _, cx| {
+            let _ = capture.update(cx, |app, cx| {
+                app.start_capture(HotkeyAction::PlayPad(id));
+                cx.notify();
+            });
+        }),
+    )
+    .item(PopupMenuItem::element(move |_, cx| {
+        let percent = format!("{:.0}%", slider.read(cx).value().start() * 100.0);
+        h_flex()
+            .gap_2()
+            // A click on the row would close the menu; keep it open while the slider moves.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child("Volume")
+            .child(div().w(px(120.)).child(Slider::new(&slider)))
+            .child(div().w(px(36.)).child(percent))
+    }))
+    .separator()
+    .item(PopupMenuItem::new("Remove").on_click(move |_, _, cx| {
+        let _ = remove.update(cx, |app, cx| {
+            app.remove_pad(id);
+            cx.notify();
+        });
+    }))
 }
 
 pub fn show(app: &mut SoundboardApp, ui: &mut egui::Ui) {
@@ -487,12 +561,7 @@ fn pad_menu(app: &mut SoundboardApp, ui: &mut egui::Ui, id: u64) {
                 .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
         );
         if r.changed() {
-            if let Some(p) = app.config.pad_mut(id) {
-                p.volume = vol;
-            }
-            if app.playing == Some(id) {
-                app.engine.params.pad_gain.store(vol);
-            }
+            app.set_pad_volume(id, vol);
         }
         if r.drag_stopped() || (r.changed() && !r.dragged()) {
             app.persist();

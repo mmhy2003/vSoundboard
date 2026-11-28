@@ -1,6 +1,11 @@
 use eframe::egui;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::h_flex;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::{Context, InteractiveElement, IntoElement, ParentElement, Styled, WeakEntity, div};
 
-use super::SoundboardApp;
+use super::{SUPPORTED_EXTENSIONS, SoundboardApp, TestId};
 use crate::config::Group;
 
 /// An open New / Rename / Delete dialog for a group.
@@ -31,6 +36,105 @@ pub fn delete_prompt(group: &Group) -> Option<String> {
         "Delete “{}” and its {n} {sounds}? The audio files stay on your PC.",
         group.name
     ))
+}
+
+/// The group tabs under the title bar (right-click for Rename / Delete), "+" for a new
+/// group, and "+ Add sound" on the right.
+pub(super) fn tab_row(app: &SoundboardApp, cx: &mut Context<SoundboardApp>) -> impl IntoElement {
+    let deletable = app.config.groups.len() > 1;
+    let tabs = app.config.groups.iter().enumerate().map(|(i, group)| {
+        let weak = cx.entity().downgrade();
+        let name = group.name.clone();
+        // The menu hangs on the label, since a Tab can't take a context menu itself.
+        let label = div()
+            .id(("tab-label", i))
+            .child(name.clone())
+            .context_menu(move |menu, _, _| tab_menu(menu, &weak, i, &name, deletable));
+        Tab::new().test_id(format!("tab-{i}")).child(label)
+    });
+    h_flex()
+        .px_3()
+        .pt_2()
+        .gap_2()
+        .child(
+            TabBar::new("groups")
+                .min_w_0()
+                .selected_index(app.config.selected_group)
+                .on_click(cx.listener(|app, i: &usize, _, cx| {
+                    app.select_group(*i);
+                    cx.notify();
+                }))
+                .children(tabs),
+        )
+        .child(
+            Button::new("new-group")
+                .ghost()
+                .label("+")
+                .tooltip("New group")
+                .test_id("new-group")
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.group_dialog = Some(GroupDialog::New {
+                        text: String::new(),
+                        error: None,
+                    });
+                    cx.notify();
+                })),
+        )
+        .child(div().flex_1())
+        .child(
+            Button::new("add-sound")
+                .primary()
+                .label("+ Add sound")
+                .test_id("add-sound")
+                .on_click(cx.listener(|app, _, _, cx| {
+                    if let Some(files) = rfd::FileDialog::new()
+                        .add_filter("Audio", &SUPPORTED_EXTENSIONS)
+                        .pick_files()
+                    {
+                        app.add_files(files);
+                        cx.notify();
+                    }
+                })),
+        )
+}
+
+/// A tab's right-click menu: Rename, and Delete unless it's the only group.
+fn tab_menu(
+    menu: PopupMenu,
+    app: &WeakEntity<SoundboardApp>,
+    index: usize,
+    name: &str,
+    deletable: bool,
+) -> PopupMenu {
+    let (rename, delete) = (app.clone(), app.clone());
+    let name = name.to_string();
+    menu.item(PopupMenuItem::new("Rename").on_click(move |_, _, cx| {
+        let text = name.clone();
+        let _ = rename.update(cx, |app, cx| {
+            app.group_dialog = Some(GroupDialog::Rename {
+                index,
+                text,
+                error: None,
+            });
+            cx.notify();
+        });
+    }))
+    .item(
+        PopupMenuItem::new("Delete")
+            .disabled(!deletable)
+            .on_click(move |_, _, cx| {
+                let _ = delete.update(cx, |app, cx| {
+                    let Some(group) = app.config.groups.get(index) else {
+                        return;
+                    };
+                    match delete_prompt(group) {
+                        Some(_) => app.group_dialog = Some(GroupDialog::Delete { index }),
+                        None => app.delete_group(index),
+                    }
+                    cx.notify();
+                });
+            }),
+    )
 }
 
 /// The row of group tabs under the top bar, with "+" for a new group.
@@ -184,8 +288,41 @@ fn delete_dialog(app: &mut SoundboardApp, ctx: &egui::Context, index: usize) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{click, open, test_app};
     use super::*;
-    use crate::config::Pad;
+    use crate::config::{self, Pad};
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn selecting_a_tab_switches_group(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = test_app(d.path());
+        app.create_group("Gaming".into());
+        app.select_group(0);
+        let (view, cx) = open(cx, app);
+        click(cx, "tab-1");
+        let path = cx.update(|_, cx| {
+            assert_eq!(view.read(cx).config.selected_group, 1);
+            view.read(cx).config_path.clone()
+        });
+        assert_eq!(config::load(&path).into_config().selected_group, 1);
+    }
+
+    #[gpui_kit::test]
+    fn plus_opens_new_group_dialog_state(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let (view, cx) = open(cx, test_app(d.path()));
+        click(cx, "new-group");
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).group_dialog,
+                Some(GroupDialog::New {
+                    text: String::new(),
+                    error: None,
+                })
+            );
+        });
+    }
 
     #[test]
     fn delete_prompt_copy() {
