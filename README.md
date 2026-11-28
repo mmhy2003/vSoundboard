@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/main-window.png" alt="vSoundboard main window: a grid of sound pads with their shortcuts, one playing, and the volume bar" width="720">
+  <img src="docs/images/main-window.png" alt="vSoundboard main window: a grid of sound pads with their shortcuts, group tabs, and the bottom bar with Stop, volumes and the Normal / Go Live switch" width="720">
 </p>
 
 The people in your Discord call hear your sounds mixed with your voice, and you hear them in your headphones too. You don't need a hardware soundboard.
@@ -50,7 +50,7 @@ Windows doesn't let an ordinary app create a microphone, so vSoundboard uses the
 2. Run it. The installer isn't code-signed, so Windows may show "Windows protected your PC". Click **More info → Run anyway**.
 3. Choose your options:
    - **Desktop shortcut.**
-   - **Start vSoundboard when Windows starts.** It starts hidden in the tray; you can change this later under ⚙ Devices.
+   - **Start vSoundboard when Windows starts.** It starts hidden in the tray; you can change this later with the **Start with Windows** switch under ⚙ Devices.
    - **Download and install VB-Cable**, offered only if it's missing. The installer fetches VB-Audio's official package and runs their setup, which asks for administrator permission. VB-CABLE is made by VB-Audio (https://vb-cable.com) and is donationware: free to use, and you can support VB-Audio at vb-cable.com.
 4. If you installed VB-Cable, **restart your PC** before using vSoundboard in Discord.
 
@@ -59,11 +59,11 @@ It installs just for your user (no administrator rights needed for vSoundboard i
 ## Setup
 
 <p align="center">
-  <img src="docs/images/devices.png" alt="The Devices screen: microphone, virtual mic and headphones dropdowns with their status, shortcuts, Start with Windows, updates and Discord setup tips" width="720">
+  <img src="docs/images/devices.png" alt="The Devices screen: microphone, virtual mic and headphones dropdowns with their status, shortcuts, the System / Light / Dark theme picker, Start with Windows, updates and Discord setup tips" width="720">
 </p>
 
 1. **VB-Cable:** if you didn't install it with the installer, get it free from https://vb-audio.com/Cable/ and restart your PC.
-2. **Start vSoundboard** and click **⚙ Devices**:
+2. **Start vSoundboard** and click **⚙ Devices** in the title bar:
    - **Microphone:** your real mic.
    - **Virtual mic (to Discord):** "CABLE Input (VB-Audio Virtual Cable)". This is picked automatically when VB-Cable is installed.
    - **Headphones:** where you want to hear the sounds yourself.
@@ -81,14 +81,15 @@ If you use Push to Talk, sounds only reach the call while you're holding your Pu
 - **Drag a pad** to move it: drop it on another pad to take that spot (the others shift along), or in the empty space to move it to the end. Esc cancels.
 - **Groups:** the tabs above the pads are your groups. Click **+** to make one and click a tab to switch to it. Only the selected group's shortcuts work, so the same keys can play different sounds in different groups. Right-click a tab to rename or delete it. To move a sound to another group, remove it and add it again there.
 - **Right-click a pad** to rename it, set its shortcut, change its volume, or remove it.
-- **Stop:** use the ■ Stop button, or set a Stop shortcut under ⚙ Devices.
+- **Stop:** use the **■ Stop** button in the bottom bar, or set a Stop shortcut under ⚙ Devices.
 - **Shortcuts are taken over:** the key press goes to vSoundboard and doesn't reach the game, so pick combinations you don't use in-game. Letters and other typing keys need Ctrl or Alt.
-- **📌 Always on top** (top bar) keeps the window above other windows. Click it again to turn it off; it's remembered between restarts.
+- **📌** (title bar) keeps the window above other windows. Click it again to turn it off; it's remembered between restarts.
+- **Light or dark:** under ⚙ Devices → Appearance, pick System (follows Windows), Light or Dark.
 - **Closing the window** keeps vSoundboard running in the system tray, so shortcuts keep working. Use the tray icon's menu to show the window again or quit.
 
 ### Go Live mode
 
-If you share your **whole screen with sound**, Discord also records the copy of each sound playing in your headphones, so viewers would hear it twice. Switch the bottom bar to **Go Live**. Sounds then play only to your headphones, and your screen share carries them to viewers once. In Go Live mode, friends in the call who aren't watching your stream won't hear sounds. You can give the switch a shortcut under ⚙ Devices.
+If you share your **whole screen with sound**, Discord also records the copy of each sound playing in your headphones, so viewers would hear it twice. Switch the bottom bar from **Normal** to **Go Live**. Sounds then play only to your headphones, and your screen share carries them to viewers once. In Go Live mode, friends in the call who aren't watching your stream won't hear sounds. You can give the switch a shortcut under ⚙ Devices.
 
 ## Updates
 
@@ -99,7 +100,7 @@ vSoundboard checks GitHub for a new version when it starts and every 6 hours.
 - **Later** hides the reminder for 24 hours.
 - **What updates don't change:** your sounds, shortcuts, Start with Windows choice or VB-Cable.
 - **If an update can't be installed,** the current version keeps running and vSoundboard tells you, with a link to download it manually.
-- Under ⚙ Devices you can turn off **Automatically check for updates**, or click **Check for updates**.
+- Under ⚙ Devices you can turn off the **Automatically check for updates** switch, or click **Check for updates**.
 
 ## Settings file
 
@@ -116,7 +117,8 @@ Contributions are welcome: bug reports, ideas, documentation and code.
 
 You need:
 
-- **Rust** (stable, MSVC toolchain) and the **Visual Studio C++ Build Tools**.
+- **Rust** (stable, MSVC toolchain) and the **Visual Studio C++ Build Tools** with the "Desktop development with C++" workload.
+- **CMake**, on PATH.
 - [**Inno Setup 7**](https://jrsoftware.org/isinfo.php) with `iscc` on PATH, and **GNU Make**. These are only needed to build the installer.
 
 ```
@@ -131,7 +133,7 @@ Run `make` to list every target.
 ## Built with
 
 - [Rust](https://www.rust-lang.org/)
-- [egui/eframe](https://github.com/emilk/egui) for the window
+- [GPUI](https://www.gpui.rs/) and [GPUI Kit](https://github.com/longbridge/gpui-kit) for the window
 - [cpal](https://github.com/RustAudio/cpal) for audio devices
 - [symphonia](https://github.com/pdeljanov/Symphonia) for decoding
 - [rubato](https://github.com/HEnquist/rubato) for resampling
