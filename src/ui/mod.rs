@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -92,6 +92,10 @@ pub struct SoundboardApp {
     pub drag_from: Option<usize>,
     /// The GPUI Kit dialog on screen, kept in step with `wanted_dialog`.
     pub open_dialog: Option<DialogKind>,
+    /// Whether the window has keyboard focus (the update offer waits for it).
+    pub focused: bool,
+    /// Whether the window is on screen rather than hidden in the tray.
+    pub visible: bool,
 }
 
 /// GPUI Kit controls with their own state (sliders, selects, inputs), made once per window.
@@ -126,6 +130,7 @@ pub enum DialogKind {
     Capture,
     Rename,
     Group,
+    Update,
 }
 
 /// A stable id for UI tests to find an element by; does nothing outside tests.
@@ -232,6 +237,8 @@ impl SoundboardApp {
             hwnd: None,
             drag_from: None,
             open_dialog: None,
+            focused: true,
+            visible: true,
         }
     }
 
@@ -288,25 +295,38 @@ impl SoundboardApp {
             Some(DialogKind::Rename)
         } else if self.group_dialog.is_some() {
             Some(DialogKind::Group)
+        } else if self.update_dialog_wanted(now_secs()) {
+            Some(DialogKind::Update)
         } else {
             None
         }
     }
 
-    /// Esc, overlay click or ✕: the same as Cancel.
+    /// Esc, overlay click or ✕: the same as Cancel / Later.
     pub fn dialog_dismissed(&mut self, kind: DialogKind) {
         match kind {
             DialogKind::Capture => self.cancel_capture(),
             DialogKind::Rename => self.finish_rename(false),
             DialogKind::Group => self.group_dialog = None,
+            DialogKind::Update => {
+                let Some(worker) = &self.updater else { return };
+                // The installer handoff can't be dismissed.
+                if self.handoff.is_some() {
+                    return;
+                }
+                let auto = update_dialog::auto_install(self.download_watched, Instant::now());
+                if let Some(action) = update_dialog::dismiss_action(&worker.state(), auto) {
+                    self.apply_update_action(action);
+                }
+            }
         }
     }
 
     /// OK, from the button or Enter in the name field.
     fn dialog_confirmed(&mut self, kind: DialogKind) {
         match kind {
-            // The capture dialog saves on a key press, never on OK.
-            DialogKind::Capture => {}
+            // The capture dialog saves on a key press, the update dialog on its own buttons.
+            DialogKind::Capture | DialogKind::Update => {}
             DialogKind::Rename => self.finish_rename(true),
             DialogKind::Group => match self.group_dialog {
                 Some(GroupDialog::Delete { .. }) => self.confirm_delete_group(true),
@@ -336,7 +356,7 @@ impl SoundboardApp {
             (DialogKind::Rename, _) => self.renaming.as_ref().map(|(_, t)| t.clone()),
             (DialogKind::Group, Some(GroupDialog::New { text, .. }))
             | (DialogKind::Group, Some(GroupDialog::Rename { text, .. })) => Some(text.clone()),
-            (DialogKind::Group, _) | (DialogKind::Capture, _) => None,
+            (DialogKind::Group, _) | (DialogKind::Capture, _) | (DialogKind::Update, _) => None,
         };
         let input = initial.map(|text| {
             let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
@@ -351,7 +371,7 @@ impl SoundboardApp {
                                 }
                             }
                             DialogKind::Group => app.set_group_dialog_text(value),
-                            DialogKind::Capture => {}
+                            DialogKind::Capture | DialogKind::Update => {}
                         }
                     }
                     InputEvent::PressEnter { .. } => app.dialog_confirmed(kind),
@@ -388,6 +408,7 @@ impl SoundboardApp {
                 DialogKind::Capture => capture::capture_dialog(dialog, &entity, Some(&keys), cx),
                 DialogKind::Rename => board::rename_sound_dialog(dialog, &entity, field.as_ref()),
                 DialogKind::Group => groups::group_dialog(dialog, &entity, field.as_ref(), cx),
+                DialogKind::Update => update_dialog::update_dialog(dialog, &entity, cx),
             }
         });
         if let Some(input) = input {
@@ -880,6 +901,18 @@ mod tests {
         assert_eq!(app.wanted_dialog(), Some(DialogKind::Rename));
         app.start_capture(HotkeyAction::Stop);
         assert_eq!(app.wanted_dialog(), Some(DialogKind::Capture));
+    }
+
+    #[test]
+    fn wanted_dialog_puts_update_last() {
+        use update_dialog::tests::{failed_handoff, idle_worker};
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.updater = Some(idle_worker(d.path()));
+        app.handoff = Some(failed_handoff());
+        assert_eq!(app.wanted_dialog(), Some(DialogKind::Update));
+        app.renaming = Some((1, "a".into()));
+        assert_eq!(app.wanted_dialog(), Some(DialogKind::Rename));
     }
 
     #[test]
