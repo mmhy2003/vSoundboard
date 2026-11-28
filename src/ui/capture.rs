@@ -101,7 +101,7 @@ pub fn show(app: &mut SoundboardApp, ctx: &egui::Context) {
                 } else if let Some(hk) = hotkeys::from_egui(
                     physical_key.unwrap_or(*key),
                     *modifiers,
-                    hotkeys::numpad_held(*key),
+                    hotkeys::numpad_held_egui(*key),
                 ) {
                     outcome = Outcome::Save(Some(hk));
                 }
