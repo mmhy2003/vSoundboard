@@ -3,6 +3,7 @@ mod bottom_bar;
 mod capture;
 mod groups;
 mod settings;
+pub mod theme;
 mod update_dialog;
 
 use std::collections::HashMap;
