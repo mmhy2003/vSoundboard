@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use eframe::egui;
+use gpui_kit::component::TitleBar;
+use gpui_kit::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use vsoundboard::audio::{SharedParams, devices, engine};
 use vsoundboard::cli;
 use vsoundboard::config::{self, LoadOutcome};
@@ -10,24 +11,7 @@ use vsoundboard::single_instance;
 use vsoundboard::ui::{self, SoundboardApp};
 use vsoundboard::update;
 
-/// egui's built-in fonts lack Arabic and many symbols; fall back to Windows' own fonts.
-fn add_system_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    for (name, file) in [("segoe", "segoeui.ttf"), ("segoe-symbol", "seguisym.ttf")] {
-        let path = std::path::Path::new(r"C:\Windows\Fonts").join(file);
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(family).or_default().push(name.into());
-            }
-        }
-    }
-    ctx.set_fonts(fonts);
-}
-
-fn main() -> eframe::Result {
+fn main() {
     let args = cli::parse(std::env::args());
     if args.check_vbcable {
         let found = devices::find_cable(&devices::list_outputs()).is_some();
@@ -38,7 +22,7 @@ fn main() -> eframe::Result {
         if !args.minimized {
             single_instance::show_existing("vSoundboard");
         }
-        return Ok(());
+        return;
     };
     let path = config::config_path();
     let outcome = config::load(&path);
@@ -96,61 +80,58 @@ fn main() -> eframe::Result {
         let _ = config::save(&path, &cfg);
     }
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("vSoundboard")
-        .with_inner_size([680.0, 480.0])
-        .with_min_inner_size([360.0, 300.0])
-        .with_drag_and_drop(true)
-        .with_window_level(ui::window_level(cfg.always_on_top))
-        .with_icon(Arc::new(egui::IconData {
-            rgba: vsoundboard::icon::icon_rgba(64).expect("64px icon"),
-            width: 64,
-            height: 64,
-        }));
-    if args.minimized {
-        // eframe always shows the window after its first frame, so a hidden start puts that
-        // frame off-screen without focus, and the app hides the window right after.
-        viewport = viewport
-            .with_position([-32_000.0, -32_000.0])
-            .with_active(false);
-    }
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "vSoundboard",
-        options,
-        Box::new(move |cc| {
-            add_system_fonts(&cc.egui_ctx);
-            let ctx = cc.egui_ctx.clone();
+    let (wake, wake_rx) = ui::wake_channel();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
             let params = Arc::new(SharedParams::from_config(&cfg));
             let eng = engine::start(
                 cfg.devices.clone(),
                 ui::engine_pads(&cfg),
                 params,
-                Arc::new(move || ctx.request_repaint()),
+                ui::waker(&wake),
             );
             let mut app = SoundboardApp::new(cfg, path, eng);
             app.notice = notice;
             app.read_only = read_only;
-            if args.minimized {
-                app.hide_frames = 3;
-                app.parked_offscreen = true;
-            }
+            // A hidden start (autostart) stays in the tray until shown.
+            app.focused = !args.minimized;
+            app.visible = !args.minimized;
             app.check_files();
             app.enable_hotkeys();
-            app.enable_tray(&cc.egui_ctx);
+            app.enable_tray(wake.clone());
             app.notice_link = update_link;
             app.can_install = can_install;
-            let repaint = cc.egui_ctx.clone();
             app.updater = Some(update::worker::UpdateWorker::start(
                 feed.unwrap_or_else(|| update::API_URL.to_string()),
                 running,
                 can_install && app.config.updates.auto_check,
-                Arc::new(move || repaint.request_repaint()),
+                ui::waker(&wake),
             ));
-            Ok(Box::new(app))
-        }),
-    )
+            let options = WindowOptions {
+                // single_instance::show_existing finds the window by this exact title.
+                titlebar: Some(TitlebarOptions {
+                    title: Some("vSoundboard".into()),
+                    ..TitleBar::title_bar_options()
+                }),
+                app_owns_titlebar_drag: true,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(680.), px(480.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(360.), px(300.))),
+                show: !args.minimized,
+                focus: !args.minimized,
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    app.attach_window(wake_rx, window, cx);
+                    app
+                })
+            })
+            .expect("open the window");
+        });
 }

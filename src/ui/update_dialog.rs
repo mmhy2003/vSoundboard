@@ -4,10 +4,15 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::dialog::{Dialog, DialogFooter};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{ActiveTheme, Disableable, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{App, Entity, ParentElement, Styled, div};
 use semver::Version;
 
-use super::SoundboardApp;
+use super::{SoundboardApp, TestId};
 use crate::update::handoff::{SETUP_MUTEX, launch_installer, wait_for_setup_mutex};
 use crate::update::worker::UpdateState;
 use crate::update::{RELEASES_PAGE, SNOOZE_SECS, Update, should_prompt};
@@ -100,6 +105,12 @@ pub fn auto_install(last_watched: Option<Instant>, now: Instant) -> bool {
     last_watched.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
 }
 
+/// Whether someone is watching the download: its dialog is open in a window on screen. A
+/// window hidden in the tray keeps its dialog until the next render, which may never come.
+pub fn watching_download(dialog_open: bool, visible: bool, state: &UpdateState) -> bool {
+    dialog_open && visible && matches!(state, UpdateState::Downloading { .. })
+}
+
 pub fn current_version() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver")
 }
@@ -109,6 +120,123 @@ pub fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// What the friend picked in the update dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpdateAction {
+    Later,
+    Install,
+    UpdateNow(Update),
+    Cancel,
+    Retry(Update),
+    Close,
+    /// Close on "The update couldn't be started".
+    CloseHandoff,
+}
+
+/// What the app must do after `tick_update`.
+#[derive(Debug, PartialEq)]
+pub enum UpdateTick {
+    Nothing,
+    /// The installer is running: quit now.
+    Quit,
+}
+
+/// Esc or clicking outside counts as Later while it's only an offer; otherwise the dialog
+/// can't be closed that way (None).
+pub fn dismiss_action(state: &UpdateState, auto: bool) -> Option<UpdateAction> {
+    match state {
+        UpdateState::Available { .. } => Some(UpdateAction::Later),
+        UpdateState::Ready { .. } if !auto => Some(UpdateAction::Later),
+        _ => None,
+    }
+}
+
+impl SoundboardApp {
+    pub fn apply_update_action(&mut self, action: UpdateAction) {
+        match action {
+            UpdateAction::Later => snooze(self),
+            UpdateAction::Install => self.download_watched = Some(Instant::now()),
+            UpdateAction::UpdateNow(u) | UpdateAction::Retry(u) => {
+                if let Some(w) = &self.updater {
+                    w.download(u);
+                }
+            }
+            UpdateAction::Cancel => {
+                if let Some(w) = &self.updater {
+                    w.cancel();
+                }
+            }
+            UpdateAction::Close => {
+                if let Some(w) = &self.updater {
+                    w.dismiss();
+                }
+            }
+            UpdateAction::CloseHandoff => {
+                self.handoff = None;
+                if let Some(w) = &self.updater {
+                    w.dismiss();
+                }
+            }
+        }
+    }
+
+    /// Move the installer handoff along and note a download being watched; starts the
+    /// installer once a watched download is ready.
+    pub fn tick_update(&mut self) -> UpdateTick {
+        let Some(worker) = &self.updater else {
+            return UpdateTick::Nothing;
+        };
+        let state = worker.state();
+        if let Some(Handoff::Waiting(rx)) = &self.handoff {
+            match handoff_step(self.quitting, rx.try_recv()) {
+                HandoffStep::Quit => {
+                    self.quitting = true;
+                    return UpdateTick::Quit;
+                }
+                HandoffStep::Failed => {
+                    if let UpdateState::Ready { update, .. } = &state {
+                        let reason = "The installer didn't start in time.".to_string();
+                        handoff_failed(self, update.clone(), reason);
+                    } else {
+                        self.handoff = None;
+                    }
+                }
+                HandoffStep::Wait | HandoffStep::Done => {}
+            }
+            return UpdateTick::Nothing;
+        }
+        if watching_download(
+            self.open_dialog == Some(super::DialogKind::Update),
+            self.visible,
+            &state,
+        ) {
+            self.download_watched = Some(Instant::now());
+        }
+        if let UpdateState::Ready { update, path } = &state
+            && self.handoff.is_none()
+            && auto_install(self.download_watched, Instant::now())
+        {
+            start_handoff(self, update, path);
+        }
+        UpdateTick::Nothing
+    }
+
+    /// Whether the update dialog should be on screen now.
+    pub fn update_dialog_wanted(&self, now: u64) -> bool {
+        let Some(worker) = &self.updater else {
+            return false;
+        };
+        self.handoff.is_some()
+            || dialog_should_show(
+                &worker.state(),
+                self.focused,
+                self.visible,
+                now,
+                self.config.updates.snoozed_until,
+            )
+    }
 }
 
 fn snooze(app: &mut SoundboardApp) {
@@ -141,195 +269,236 @@ fn handoff_failed(app: &mut SoundboardApp, update: Update, reason: String) {
     app.handoff = Some(Handoff::Failed { update, reason });
 }
 
-pub fn show(app: &mut SoundboardApp, ctx: &egui::Context) {
-    let Some(worker) = &app.updater else { return };
-    let state = worker.state();
-    let current = current_version();
+/// A dialog button that applies `action`.
+fn action_button(
+    id: &'static str,
+    label: &'static str,
+    app: &Entity<SoundboardApp>,
+    action: UpdateAction,
+) -> Button {
+    let app = app.clone();
+    Button::new(id)
+        .label(label)
+        .test_id(id)
+        .on_click(move |_, _, cx| {
+            let action = action.clone();
+            app.update(cx, |app, cx| {
+                app.apply_update_action(action);
+                cx.notify();
+            })
+        })
+}
 
-    // Installer handoff in progress or failed: that takes over the dialog.
-    if let Some(Handoff::Waiting(rx)) = &app.handoff {
-        match handoff_step(app.quitting, rx.try_recv()) {
-            HandoffStep::Quit => {
-                app.quitting = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            HandoffStep::Failed => {
-                if let UpdateState::Ready { update, .. } = &state {
-                    let reason = "The installer didn't start in time.".to_string();
-                    handoff_failed(app, update.clone(), reason);
-                } else {
-                    app.handoff = None;
-                }
-            }
-            HandoffStep::Wait | HandoffStep::Done => {}
-        }
-        egui::Modal::new(egui::Id::unique("update")).show(ctx, |ui| {
-            ui.label("Starting the installer…");
-        });
-        ctx.request_repaint_after(Duration::from_millis(100));
-        return;
-    }
-    if let Some(Handoff::Failed { update, reason }) = &app.handoff {
-        let (update, reason) = (update.clone(), reason.clone());
-        let mut close = false;
-        egui::Modal::new(egui::Id::unique("update")).show(ctx, |ui| {
-            ui.label(format!("The update couldn't be started. {reason}"));
-            ui.horizontal(|ui| {
-                if ui.button("Download manually").clicked() {
-                    ctx.open_url(egui::OpenUrl::new_tab(&update.page));
-                }
-                close = ui.button("Close").clicked();
-            });
-        });
-        if close {
-            app.handoff = None;
-            if let Some(w) = &app.updater {
-                w.dismiss();
-            }
-        }
-        return;
-    }
+/// A link-styled button that opens `url` in the browser.
+fn link_button(id: &'static str, label: &'static str, url: String) -> Button {
+    Button::new(id)
+        .link()
+        .label(label)
+        .test_id(id)
+        .on_click(move |_, _, cx| cx.open_url(&url))
+}
 
-    let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
-    if !dialog_should_show(
-        &state,
-        focused,
-        true,
-        now_secs(),
-        app.config.updates.snoozed_until,
-    ) {
-        return;
-    }
+/// The update dialog as it stands now: the offer, the download, the installer handoff.
+pub(super) fn update_dialog(dialog: Dialog, app: &Entity<SoundboardApp>, cx: &App) -> Dialog {
+    let state = app.read(cx);
+    let Some(worker) = &state.updater else {
+        return dialog;
+    };
+    let update_state = worker.state();
+    let auto = auto_install(state.download_watched, Instant::now());
+    let can_install = state.can_install;
+    // Only an offer can be put off with ✕, Esc or a click outside.
+    let closable = state.handoff.is_none() && dismiss_action(&update_state, auto).is_some();
+    let dialog = dialog
+        .close_button(closable)
+        .keyboard(closable)
+        .overlay_closable(closable);
+    let warning = || {
+        div()
+            .text_sm()
+            .text_color(cx.theme().warning)
+            .child(RESTART_WARNING)
+    };
 
-    let auto = auto_install(app.download_watched, Instant::now());
-    enum Action {
-        None,
-        Later,
-        Install,
-        UpdateNow(Update),
-        Cancel,
-        Retry(Update),
-        Close,
-    }
-    let mut action = Action::None;
-    let can_install = app.can_install;
-    let response = egui::Modal::new(egui::Id::unique("update")).show(ctx, |ui| {
-        ui.set_max_width(420.0);
-        match &state {
-            UpdateState::Available { update, .. } => {
-                ui.heading("Update available");
-                ui.label(available_text(&update.version, &current));
-                ui.label(RESTART_WARNING);
-                let page = if update.page.is_empty() {
-                    RELEASES_PAGE
-                } else {
-                    &update.page
-                };
-                ui.hyperlink_to("What's new", page);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(can_install, egui::Button::new("Update now"))
-                        .on_disabled_hover_text(ONLY_INSTALLED)
-                        .clicked()
-                    {
-                        action = Action::UpdateNow(update.clone());
-                    }
-                    if ui.button("Later").clicked() {
-                        action = Action::Later;
-                    }
-                });
-            }
-            UpdateState::Downloading { update, done } => {
-                app.download_watched = Some(Instant::now());
-                let pct = (*done * 100).checked_div(update.size).unwrap_or(0).min(100);
-                ui.label(format!("Downloading… {pct}%"));
-                ui.add(egui::ProgressBar::new(pct as f32 / 100.0));
-                if ui.button("Cancel").clicked() {
-                    action = Action::Cancel;
-                }
-            }
-            UpdateState::Ready { update, .. } if !auto => {
-                // Finished while the window was hidden: ask before restarting.
-                ui.heading("Update ready");
-                ui.label(format!(
-                    "vSoundboard {} is ready to install.",
-                    update.version
-                ));
-                ui.label(RESTART_WARNING);
-                ui.horizontal(|ui| {
-                    if ui.button("Install now").clicked() {
-                        action = Action::Install;
-                    }
-                    if ui.button("Later").clicked() {
-                        action = Action::Later;
-                    }
-                });
-            }
-            UpdateState::Ready { .. } => {
-                ui.label("Starting the installer…");
-            }
-            UpdateState::DownloadFailed { update, reason } => {
-                ui.label(format!("The update couldn't be downloaded. {reason}"));
-                ui.horizontal(|ui| {
-                    if ui.button("Try again").clicked() {
-                        action = Action::Retry(update.clone());
-                    }
-                    if ui.button("Download manually").clicked() {
-                        ctx.open_url(egui::OpenUrl::new_tab(&update.page));
-                    }
-                    if ui.button("Close").clicked() {
-                        action = Action::Close;
-                    }
-                });
-            }
-            _ => {}
+    match &state.handoff {
+        Some(Handoff::Waiting(_)) => return dialog.child("Starting the installer…"),
+        Some(Handoff::Failed { update, reason }) => {
+            return dialog
+                .child(format!("The update couldn't be started. {reason}"))
+                .footer(
+                    DialogFooter::new()
+                        .child(link_button(
+                            "update-manual",
+                            "Download manually",
+                            update.page.clone(),
+                        ))
+                        .child(action_button(
+                            "update-close",
+                            "Close",
+                            app,
+                            UpdateAction::CloseHandoff,
+                        )),
+                );
         }
-    });
-    // Esc or clicking outside counts as Later while it's only an offer.
-    if response.should_close()
-        && (matches!(state, UpdateState::Available { .. })
-            || (matches!(state, UpdateState::Ready { .. }) && !auto))
-        && matches!(action, Action::None)
-    {
-        action = Action::Later;
+        None => {}
     }
 
-    match action {
-        Action::None => {}
-        Action::Later => snooze(app),
-        Action::Install => app.download_watched = Some(Instant::now()),
-        Action::UpdateNow(u) | Action::Retry(u) => {
-            if let Some(w) = &app.updater {
-                w.download(u);
-            }
+    match update_state {
+        UpdateState::Available { update, .. } => {
+            let page = if update.page.is_empty() {
+                RELEASES_PAGE.to_string()
+            } else {
+                update.page.clone()
+            };
+            let now = action_button(
+                "update-now",
+                "Update now",
+                app,
+                UpdateAction::UpdateNow(update.clone()),
+            )
+            .primary()
+            .disabled(!can_install)
+            .when(!can_install, |b| b.tooltip(ONLY_INSTALLED));
+            dialog
+                .title("Update available")
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(available_text(&update.version, &current_version()))
+                        .child(warning())
+                        .child(div().child(link_button("update-whats-new", "What's new", page))),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(action_button(
+                            "update-later",
+                            "Later",
+                            app,
+                            UpdateAction::Later,
+                        ))
+                        .child(now),
+                )
         }
-        Action::Cancel => {
-            if let Some(w) = &app.updater {
-                w.cancel();
-            }
+        UpdateState::Downloading { update, done } => {
+            let pct = (done * 100).checked_div(update.size).unwrap_or(0).min(100);
+            dialog
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(format!("Downloading… {pct}%"))
+                        .child(Progress::new("update-progress").value(pct as f32)),
+                )
+                .footer(DialogFooter::new().child(action_button(
+                    "update-cancel",
+                    "Cancel",
+                    app,
+                    UpdateAction::Cancel,
+                )))
         }
-        Action::Close => {
-            if let Some(w) = &app.updater {
-                w.dismiss();
-            }
-        }
-    }
-    if let UpdateState::Ready { update, path } = &state
-        && app.handoff.is_none()
-        && auto_install(app.download_watched, Instant::now())
-    {
-        start_handoff(app, update, path);
-    }
-    if matches!(state, UpdateState::Downloading { .. }) {
-        ctx.request_repaint_after(Duration::from_millis(100));
+        // Finished while the window was hidden: ask before restarting.
+        UpdateState::Ready { update, .. } if !auto => dialog
+            .title("Update ready")
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(format!(
+                        "vSoundboard {} is ready to install.",
+                        update.version
+                    ))
+                    .child(warning()),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(action_button(
+                        "update-later",
+                        "Later",
+                        app,
+                        UpdateAction::Later,
+                    ))
+                    .child(
+                        action_button("update-install", "Install now", app, UpdateAction::Install)
+                            .primary(),
+                    ),
+            ),
+        UpdateState::Ready { .. } => dialog.child("Starting the installer…"),
+        UpdateState::DownloadFailed { update, reason } => dialog
+            .child(format!("The update couldn't be downloaded. {reason}"))
+            .footer(
+                DialogFooter::new()
+                    .child(link_button(
+                        "update-manual",
+                        "Download manually",
+                        update.page.clone(),
+                    ))
+                    .child(action_button(
+                        "update-close",
+                        "Close",
+                        app,
+                        UpdateAction::Close,
+                    ))
+                    .child(
+                        action_button(
+                            "update-retry",
+                            "Try again",
+                            app,
+                            UpdateAction::Retry(update),
+                        )
+                        .primary(),
+                    ),
+            ),
+        _ => dialog,
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use super::super::test_support::{click, open, test_app};
     use super::*;
+    use crate::update::worker::{Timing, UpdateWorker};
+    use gpui_kit::TestAppContext;
+
+    /// A worker that never checks on its own, so its unreachable feed is never asked.
+    pub fn idle_worker(dir: &std::path::Path) -> UpdateWorker {
+        UpdateWorker::start_with_timing(
+            "http://127.0.0.1:9/".into(),
+            current_version(),
+            false,
+            std::sync::Arc::new(|| {}),
+            Timing {
+                first: Duration::from_secs(3600),
+                interval: Duration::from_secs(3600),
+                download_dir: dir.join("downloads"),
+            },
+        )
+    }
+
+    pub fn failed_handoff() -> Handoff {
+        Handoff::Failed {
+            update: Update {
+                version: Version::new(9, 0, 0),
+                url: String::new(),
+                size: 1,
+                sha256: String::new(),
+                page: String::new(),
+            },
+            reason: "The installer didn't start in time.".into(),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn failed_handoff_close_clears_it(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = test_app(d.path());
+        app.updater = Some(idle_worker(d.path()));
+        app.handoff = Some(failed_handoff());
+        let (view, cx) = open(cx, app);
+        click(cx, "update-close");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.handoff.is_none());
+            assert_eq!(app.open_dialog, None, "the dialog went away");
+        });
+    }
 
     fn available(manual: bool) -> UpdateState {
         UpdateState::Available {
@@ -399,6 +568,27 @@ mod tests {
     }
 
     #[test]
+    fn download_watched_only_on_screen() {
+        let downloading = UpdateState::Downloading {
+            update: Update {
+                version: Version::new(0, 3, 0),
+                url: String::new(),
+                size: 10,
+                sha256: String::new(),
+                page: String::new(),
+            },
+            done: 1,
+        };
+        assert!(watching_download(true, true, &downloading));
+        assert!(
+            !watching_download(true, false, &downloading),
+            "closed to the tray with the dialog still open"
+        );
+        assert!(!watching_download(false, true, &downloading));
+        assert!(!watching_download(true, true, &available(false)));
+    }
+
+    #[test]
     fn install_only_starts_by_itself_when_watched() {
         let now = Instant::now();
         assert!(auto_install(Some(now - Duration::from_millis(200)), now));
@@ -407,6 +597,47 @@ mod tests {
             "window was hidden"
         );
         assert!(!auto_install(None, now));
+    }
+
+    #[test]
+    fn dismiss_only_for_offers() {
+        let update = Update {
+            version: Version::new(0, 3, 0),
+            url: String::new(),
+            size: 10,
+            sha256: String::new(),
+            page: String::new(),
+        };
+        let ready = UpdateState::Ready {
+            update: update.clone(),
+            path: "setup.exe".into(),
+        };
+        assert_eq!(
+            dismiss_action(&available(false), false),
+            Some(UpdateAction::Later)
+        );
+        assert_eq!(dismiss_action(&ready, false), Some(UpdateAction::Later));
+        assert_eq!(dismiss_action(&ready, true), None, "installing by itself");
+        let downloading = UpdateState::Downloading { update, done: 1 };
+        assert_eq!(dismiss_action(&downloading, false), None);
+    }
+
+    #[test]
+    fn later_snoozes_for_a_day() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = test_app(d.path());
+        app.apply_update_action(UpdateAction::Later);
+        let until = app.config.updates.snoozed_until.unwrap();
+        assert!(until >= now_secs() + SNOOZE_SECS - 1, "{until}");
+        let saved = crate::config::load(&app.config_path).into_config();
+        assert_eq!(saved.updates.snoozed_until, Some(until), "saved");
+    }
+
+    #[test]
+    fn no_updater_never_wants_dialog() {
+        let d = tempfile::tempdir().unwrap();
+        let app = test_app(d.path());
+        assert!(!app.update_dialog_wanted(now_secs()));
     }
 
     #[test]

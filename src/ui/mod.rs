@@ -3,21 +3,35 @@ mod bottom_bar;
 mod capture;
 mod groups;
 mod settings;
+#[cfg(test)]
+mod test_support;
+pub mod theme;
 mod update_dialog;
+pub mod window;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use eframe::egui;
+use futures::{FutureExt, StreamExt};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
+use gpui_kit::component::{ActiveTheme, WindowExt, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    App, AppContext, Context, Div, Entity, ExternalPaths, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Styled, Window, div, px,
+};
 
 use crate::audio::engine::{EngineCommand, EngineEvent, EngineHandle};
 use crate::audio::player::PlayerEvent;
-use crate::config::{self, Config, RoutingMode};
+use crate::config::{self, Config, RoutingMode, ThemeChoice};
 use crate::hotkeys::{HotkeyAction, HotkeyRegistry};
 use crate::tray::{self, TrayRequests};
+use crate::update::worker::UpdateState;
+use update_dialog::{Handoff, UpdateTick};
 
 pub use capture::Capture;
 pub use groups::GroupDialog;
@@ -56,10 +70,8 @@ pub struct SoundboardApp {
     pub tray: Option<tray_icon::TrayIcon>,
     pub tray_requests: Arc<TrayRequests>,
     quitting: bool,
-    /// Frames left in which to hide the window (start hidden in the tray).
-    pub hide_frames: u8,
-    /// The window was started off-screen (hidden start) and needs a real position when shown.
-    pub parked_offscreen: bool,
+    /// `shutdown` has run (it is reached both from closing the window and from quitting).
+    shut_down: bool,
     /// Set when the settings file couldn't be read; nothing is saved so it isn't overwritten.
     pub read_only: bool,
     /// Background update checker (None in tests).
@@ -72,6 +84,86 @@ pub struct SoundboardApp {
     pub notice_link: Option<String>,
     /// Last frame the download progress was on screen (decides whether to install right away).
     pub download_watched: Option<std::time::Instant>,
+    /// The GPUI Kit controls that keep state between frames; None until `init_view`.
+    widgets: Option<Widgets>,
+    /// The Win32 handle of the GPUI window, once it is open.
+    pub hwnd: Option<isize>,
+    /// Index of the pad being dragged to a new place, while a drag is under way.
+    pub drag_from: Option<usize>,
+    /// The GPUI Kit dialog on screen, kept in step with `wanted_dialog`.
+    pub open_dialog: Option<DialogKind>,
+    /// Whether the window has keyboard focus (the update offer waits for it).
+    pub focused: bool,
+    /// Whether the window is on screen rather than hidden in the tray.
+    pub visible: bool,
+}
+
+/// GPUI Kit controls with their own state (sliders, selects, inputs), made once per window.
+pub struct Widgets {
+    /// Focus for the board itself, so it hears Esc during a pad drag.
+    focus: FocusHandle,
+    /// Focus for the shortcut capture dialog, so it hears the keys pressed.
+    capture_focus: FocusHandle,
+    /// The name field of the open Rename sound / group dialog.
+    name_input: Option<Entity<InputState>>,
+    /// The bottom bar's Sounds and Mic volume sliders.
+    sounds: Entity<SliderState>,
+    mic: Entity<SliderState>,
+    /// The Devices screen's Headphones volume slider.
+    monitor: Entity<SliderState>,
+    /// The Devices screen's pickers, while it is open.
+    devices: Option<settings::DeviceSelects>,
+}
+
+/// The volumes a slider sets, besides each pad's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gain {
+    Sounds,
+    Mic,
+    Monitor,
+}
+
+/// The dialogs the window can show, one at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DialogKind {
+    // Priority order when several are wanted: Capture > Rename > Group > Update.
+    Capture,
+    Rename,
+    Group,
+    Update,
+}
+
+/// A stable id for UI tests to find an element by; does nothing outside tests.
+pub(crate) trait TestId: Sized {
+    fn test_id(self, id: impl Into<String>) -> Self;
+}
+
+impl<E: InteractiveElement> TestId for E {
+    #[cfg(test)]
+    fn test_id(self, id: impl Into<String>) -> Self {
+        let id = id.into();
+        self.debug_selector(move || id)
+    }
+
+    #[cfg(not(test))]
+    fn test_id(self, _id: impl Into<String>) -> Self {
+        self
+    }
+}
+
+/// A shortcut label drawn as a small mono keycap ("Ctrl+1", "—").
+pub fn keycap(label: impl Into<SharedString>, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .px_1p5()
+        .rounded(theme.radius * 0.5)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.muted)
+        .text_color(theme.muted_foreground)
+        .font_family(theme.mono_font_family.clone())
+        .text_xs()
+        .child(label.into())
 }
 
 /// The pad table the engine needs: (id, file, volume).
@@ -81,11 +173,47 @@ pub fn engine_pads(cfg: &Config) -> Vec<(u64, PathBuf, f32)> {
         .collect()
 }
 
-pub fn window_level(always_on_top: bool) -> egui::WindowLevel {
-    if always_on_top {
-        egui::WindowLevel::AlwaysOnTop
+/// Wakes the UI from another thread (engine, updater, tray); the window's task reads it.
+pub type Wake = futures::channel::mpsc::UnboundedSender<()>;
+pub type WakeRx = futures::channel::mpsc::UnboundedReceiver<()>;
+
+pub fn wake_channel() -> (Wake, WakeRx) {
+    futures::channel::mpsc::unbounded()
+}
+
+/// The callback the engine and the updater call to wake the UI.
+pub fn waker(wake: &Wake) -> Arc<dyn Fn() + Send + Sync> {
+    let wake = wake.clone();
+    Arc::new(move || {
+        let _ = wake.unbounded_send(());
+    })
+}
+
+/// How often to refresh without a wake-up; None = only on wake-ups.
+pub fn refresh_interval(playing: bool, checking: bool, transferring: bool) -> Option<Duration> {
+    if transferring {
+        // A download running or the installer handoff waiting.
+        Some(Duration::from_millis(100))
+    } else if playing || checking {
+        Some(Duration::from_millis(200))
     } else {
-        egui::WindowLevel::Normal
+        None
+    }
+}
+
+/// What the window's close button does.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Hide in the tray; shortcuts keep working.
+    Hide,
+    Quit,
+}
+
+pub fn close_action(has_tray: bool, quitting: bool) -> CloseAction {
+    if has_tray && !quitting {
+        CloseAction::Hide
+    } else {
+        CloseAction::Quit
     }
 }
 
@@ -94,6 +222,12 @@ pub fn grid_columns(available_width: f32) -> usize {
     const PAD: f32 = 140.0;
     const GAP: f32 = 8.0;
     (((available_width + GAP) / (PAD + GAP)).floor() as usize).max(1)
+}
+
+/// How far through the sound playback is, 0..=1; None when its length is unknown.
+pub fn progress(elapsed: Duration, total: Option<Duration>) -> Option<f32> {
+    let total = total.filter(|t| !t.is_zero())?;
+    Some((elapsed.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0))
 }
 
 /// "1:05", "12:00", "1:02:03"
@@ -127,24 +261,208 @@ impl SoundboardApp {
             tray: None,
             tray_requests: Arc::default(),
             quitting: false,
-            hide_frames: 0,
-            parked_offscreen: false,
+            shut_down: false,
             read_only: false,
             updater: None,
             can_install: false,
             handoff: None,
             notice_link: None,
             download_watched: None,
+            widgets: None,
+            hwnd: None,
+            drag_from: None,
+            open_dialog: None,
+            focused: true,
+            visible: true,
         }
     }
 
+    /// Makes the window's stateful controls; call once when the view is put in a window.
+    pub fn init_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let sounds = self.gain_slider(Gain::Sounds, self.config.volumes.sounds, cx);
+        let mic = self.gain_slider(Gain::Mic, self.config.volumes.mic, cx);
+        let monitor = self.gain_slider(Gain::Monitor, self.config.volumes.monitor, cx);
+        self.widgets = Some(Widgets {
+            focus,
+            capture_focus: cx.focus_handle(),
+            name_input: None,
+            sounds,
+            mic,
+            monitor,
+            devices: None,
+        });
+    }
+
+    /// A 0..=1 volume slider: moving it sets `gain`, letting go saves.
+    fn gain_slider(&self, gain: Gain, value: f32, cx: &mut Context<Self>) -> Entity<SliderState> {
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.01)
+                .default_value(value)
+        });
+        cx.subscribe(&slider, move |app, _, e: &SliderEvent, cx| {
+            match e {
+                SliderEvent::Change(v) => app.set_gain(gain, v.start()),
+                SliderEvent::Release(_) => app.persist(),
+            }
+            cx.notify();
+        })
+        .detach();
+        slider
+    }
+
+    /// The bottom bar's (Sounds, Mic) sliders, once the view is in a window.
+    pub(crate) fn gain_sliders(&self) -> Option<(Entity<SliderState>, Entity<SliderState>)> {
+        self.widgets
+            .as_ref()
+            .map(|w| (w.sounds.clone(), w.mic.clone()))
+    }
+
+    /// The dialog the state asks for, in priority order Capture > Rename > Group > Update.
+    pub fn wanted_dialog(&self) -> Option<DialogKind> {
+        if self.capture.is_some() {
+            Some(DialogKind::Capture)
+        } else if self.renaming.is_some() {
+            Some(DialogKind::Rename)
+        } else if self.group_dialog.is_some() {
+            Some(DialogKind::Group)
+        } else if self.update_dialog_wanted(now_secs()) {
+            Some(DialogKind::Update)
+        } else {
+            None
+        }
+    }
+
+    /// Esc, overlay click or ✕: the same as Cancel / Later.
+    pub fn dialog_dismissed(&mut self, kind: DialogKind) {
+        match kind {
+            DialogKind::Capture => self.cancel_capture(),
+            DialogKind::Rename => self.finish_rename(false),
+            DialogKind::Group => self.group_dialog = None,
+            DialogKind::Update => {
+                let Some(worker) = &self.updater else { return };
+                // The installer handoff can't be dismissed.
+                if self.handoff.is_some() {
+                    return;
+                }
+                let auto = update_dialog::auto_install(self.download_watched, Instant::now());
+                if let Some(action) = update_dialog::dismiss_action(&worker.state(), auto) {
+                    self.apply_update_action(action);
+                }
+            }
+        }
+    }
+
+    /// OK, from the button or Enter in the name field.
+    fn dialog_confirmed(&mut self, kind: DialogKind) {
+        match kind {
+            // The capture dialog saves on a key press, the update dialog on its own buttons.
+            DialogKind::Capture | DialogKind::Update => {}
+            DialogKind::Rename => self.finish_rename(true),
+            DialogKind::Group => match self.group_dialog {
+                Some(GroupDialog::Delete { .. }) => self.confirm_delete_group(true),
+                Some(_) => self.submit_group_name(),
+                None => {}
+            },
+        }
+    }
+
+    /// Open/close GPUI Kit dialogs so that `open_dialog == wanted_dialog()`.
+    fn sync_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = self.wanted_dialog();
+        if wanted == self.open_dialog {
+            return;
+        }
+        if self.open_dialog.take().is_some() {
+            window.close_dialog(cx);
+        }
+        let Some(widgets) = self.widgets.as_mut() else {
+            return;
+        };
+        widgets.name_input = None;
+        let Some(kind) = wanted else {
+            return;
+        };
+        let initial = match (kind, &self.group_dialog) {
+            (DialogKind::Rename, _) => self.renaming.as_ref().map(|(_, t)| t.clone()),
+            (DialogKind::Group, Some(GroupDialog::New { text, .. }))
+            | (DialogKind::Group, Some(GroupDialog::Rename { text, .. })) => Some(text.clone()),
+            (DialogKind::Group, _) | (DialogKind::Capture, _) | (DialogKind::Update, _) => None,
+        };
+        let input = initial.map(|text| {
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+            cx.subscribe_in(&input, window, move |app, input, e: &InputEvent, _, cx| {
+                match e {
+                    InputEvent::Change => {
+                        let value = input.read(cx).value().to_string();
+                        match kind {
+                            DialogKind::Rename => {
+                                if let Some((_, text)) = app.renaming.as_mut() {
+                                    *text = value;
+                                }
+                            }
+                            DialogKind::Group => app.set_group_dialog_text(value),
+                            DialogKind::Capture | DialogKind::Update => {}
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => app.dialog_confirmed(kind),
+                    _ => {}
+                }
+                cx.notify();
+            })
+            .detach();
+            input
+        });
+        widgets.name_input = input.clone();
+
+        let capture_focus = widgets.capture_focus.clone();
+        let entity = cx.entity();
+        let field = input.clone();
+        let keys = capture_focus.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let closed = entity.clone();
+            let dialog = dialog
+                .w(px(420.))
+                // Enter in the field already confirms (InputEvent::PressEnter); the dialog
+                // itself closes when the state no longer wants it.
+                .on_ok(|_, _, _| false)
+                .on_close(move |_, _, cx| {
+                    closed.update(cx, |app, cx| {
+                        if app.wanted_dialog() == Some(kind) {
+                            app.dialog_dismissed(kind);
+                        }
+                        app.open_dialog = None;
+                        cx.notify();
+                    })
+                });
+            match kind {
+                DialogKind::Capture => capture::capture_dialog(dialog, &entity, Some(&keys), cx),
+                DialogKind::Rename => board::rename_sound_dialog(dialog, &entity, field.as_ref()),
+                DialogKind::Group => groups::group_dialog(dialog, &entity, field.as_ref(), cx),
+                DialogKind::Update => update_dialog::update_dialog(dialog, &entity, cx),
+            }
+        });
+        if let Some(input) = input {
+            input.update(cx, |s, cx| s.focus(window, cx));
+        } else if kind == DialogKind::Capture {
+            window.focus(&capture_focus, cx);
+            capture::poll_while_capturing(window, cx);
+        }
+        self.open_dialog = Some(kind);
+    }
+
+    /// The board's own focus, once the view is in a window.
+    pub(crate) fn focus_handle(&self) -> Option<FocusHandle> {
+        self.widgets.as_ref().map(|w| w.focus.clone())
+    }
+
     /// Install the tray icon; call on the UI thread.
-    pub fn enable_tray(&mut self, ctx: &egui::Context) {
-        match tray::install(
-            ctx.clone(),
-            self.engine.tx.clone(),
-            self.tray_requests.clone(),
-        ) {
+    pub fn enable_tray(&mut self, wake: Wake) {
+        match tray::install(wake, self.engine.tx.clone(), self.tray_requests.clone()) {
             Ok(icon) => self.tray = Some(icon),
             Err(e) => self.notice = Some(format!("Couldn't add the tray icon: {e}")),
         }
@@ -213,9 +531,11 @@ impl SoundboardApp {
     }
 
     /// Pin the window above other windows (or unpin it); remembered between restarts.
-    pub fn set_always_on_top(&mut self, ctx: &egui::Context, on: bool) {
+    pub fn pin_window(&mut self, on: bool) {
         self.config.always_on_top = on;
-        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(window_level(on)));
+        if let Some(h) = self.hwnd {
+            window::set_topmost(h, on);
+        }
         self.persist();
     }
 
@@ -257,6 +577,33 @@ impl SoundboardApp {
         }
         self.persist();
         self.refresh_hotkeys();
+    }
+
+    /// Change a pad's volume while its slider moves; saving waits for the drag to end.
+    pub fn set_pad_volume(&mut self, id: u64, vol: f32) {
+        if let Some(p) = self.config.pad_mut(id) {
+            p.volume = vol;
+        }
+        if self.playing == Some(id) {
+            self.engine.params.pad_gain.store(vol);
+        }
+    }
+
+    /// Change a volume while its slider moves; saving waits for the drag to end.
+    pub fn set_gain(&mut self, gain: Gain, v: f32) {
+        let (setting, param) = match gain {
+            Gain::Sounds => (
+                &mut self.config.volumes.sounds,
+                &self.engine.params.sounds_gain,
+            ),
+            Gain::Mic => (&mut self.config.volumes.mic, &self.engine.params.mic_gain),
+            Gain::Monitor => (
+                &mut self.config.volumes.monitor,
+                &self.engine.params.monitor_gain,
+            ),
+        };
+        *setting = v;
+        param.store(v);
     }
 
     pub fn remove_pad(&mut self, id: u64) {
@@ -366,72 +713,138 @@ impl SoundboardApp {
     }
 }
 
-impl eframe::App for SoundboardApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
-
-        if self.hide_frames > 0 {
-            self.hide_frames -= 1;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            ctx.request_repaint();
+impl SoundboardApp {
+    /// Wires the window's lifecycle: wake-ups and timed refresh, focus, theme, close to tray
+    /// and quit. Called once from the `open_window` closure.
+    pub fn attach_window(&mut self, wake_rx: WakeRx, window: &mut Window, cx: &mut Context<Self>) {
+        self.init_view(window, cx);
+        self.hwnd = window::hwnd_of(window);
+        if let Some(h) = self.hwnd {
+            window::set_topmost(h, self.config.always_on_top);
         }
-
-        if self.tray_requests.show.swap(false, Ordering::Relaxed) {
-            if std::mem::take(&mut self.parked_offscreen) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                    160.0, 120.0,
-                )));
+        theme::apply(self.config.theme, window, cx);
+        cx.observe_window_activation(window, |app, window, cx| {
+            app.focus_changed(window.is_window_active(), cx)
+        })
+        .detach();
+        cx.observe_window_appearance(window, |app, window, cx| {
+            if app.config.theme == ThemeChoice::System {
+                theme::apply(app.config.theme, window, cx);
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        })
+        .detach();
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            this.update(cx, |app, _| {
+                let close = app.close_requested();
+                if close {
+                    // The window and this view go away before the app quits.
+                    app.shutdown();
+                }
+                close
+            })
+            .unwrap_or(true)
+        });
+        cx.on_app_quit(|app, _| {
+            app.shutdown();
+            async {}
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut rx = wake_rx;
+            loop {
+                let Ok(wait) = this.update(cx, |app, _| app.refresh_wait()) else {
+                    break;
+                };
+                let woke = match wait {
+                    Some(d) => futures::select_biased! {
+                        w = rx.next() => w.is_some(),
+                        _ = cx.background_executor().timer(d).fuse() => true,
+                    },
+                    None => rx.next().await.is_some(),
+                };
+                if !woke {
+                    break;
+                }
+                while rx.try_recv().is_ok() {}
+                if this
+                    .update_in(cx, |app, window, cx| app.tick(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// How long the wake task may sleep before the next refresh.
+    fn refresh_wait(&self) -> Option<Duration> {
+        let state = self.updater.as_ref().map(|w| w.state());
+        refresh_interval(
+            self.playing.is_some(),
+            matches!(state, Some(UpdateState::Checking)),
+            matches!(state, Some(UpdateState::Downloading { .. }))
+                || matches!(self.handoff, Some(Handoff::Waiting(_))),
+        )
+    }
+
+    /// Drain engine events, act on tray requests and the update/handoff state, then redraw.
+    pub fn tick(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.drain_events();
+        if self.tray_requests.show.swap(false, Ordering::Relaxed) {
+            if let Some(h) = self.hwnd {
+                window::show_and_focus(h);
+            }
+            self.visible = true;
+            self.focused = true;
         }
         if self.tray_requests.quit.swap(false, Ordering::Relaxed) {
             self.quitting = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            cx.quit();
         }
-        let (close, focused) =
-            ctx.input(|i| (i.viewport().close_requested(), i.viewport().focused));
-        if self.capture.is_some() && (close || focused == Some(false)) {
+        if self.tick_update() == UpdateTick::Quit {
+            cx.quit();
+        }
+        cx.notify();
+    }
+
+    /// The close button: with a tray icon the window hides (false), otherwise it closes (true).
+    pub fn close_requested(&mut self) -> bool {
+        self.close_with_tray(self.tray.is_some())
+    }
+
+    /// `close_requested`, with whether there is a tray icon given.
+    fn close_with_tray(&mut self, has_tray: bool) -> bool {
+        self.window_focus_lost();
+        match close_action(has_tray, self.quitting) {
+            CloseAction::Hide => {
+                if let Some(h) = self.hwnd {
+                    window::hide(h);
+                }
+                self.visible = false;
+                false
+            }
+            CloseAction::Quit => true,
+        }
+    }
+
+    /// The window gained or lost keyboard focus.
+    pub fn focus_changed(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.focused = active;
+        if active {
+            self.visible = true;
+        } else {
             self.window_focus_lost();
         }
-        // With a tray icon, the close button hides the window and shortcuts keep working.
-        if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() && !self.quitting {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
+        cx.notify();
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect()
-        });
-        if !dropped.is_empty() {
-            self.add_files(dropped);
+    /// Store the routing mode, save, and stop the engine; runs once, however the app ends.
+    pub fn shutdown(&mut self) {
+        if std::mem::replace(&mut self.shut_down, true) {
+            return;
         }
-        match self.screen {
-            Screen::Board => {
-                bottom_bar::show(self, ui);
-                board::show(self, ui);
-            }
-            Screen::Settings => settings::show(self, ui),
-        }
-        capture::show(self, ui.ctx());
-        update_dialog::show(self, ui.ctx());
-        board::rename_dialog(self, ui.ctx());
-        groups::dialog(self, ui.ctx());
-        if self.playing.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(200));
-        }
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.config.mode = if self.engine.params.go_live() {
             RoutingMode::GoLive
         } else {
@@ -442,21 +855,251 @@ impl eframe::App for SoundboardApp {
     }
 }
 
+impl Render for SoundboardApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() {
+            self.drag_from = None;
+        }
+        let (bg, fg, ring) = (
+            cx.theme().background,
+            cx.theme().foreground,
+            cx.theme().ring,
+        );
+        let root = v_flex()
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .when_some(self.focus_handle(), |root, focus| root.track_focus(&focus))
+            .on_key_down(cx.listener(|_, e: &KeyDownEvent, window, cx| {
+                // GPUI keeps a drag going on Esc; drop it without moving anything.
+                if e.keystroke.key == "escape" && cx.stop_active_drag(window) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_drop(cx.listener(|app, paths: &ExternalPaths, _, cx| {
+                app.add_files(paths.paths().to_vec());
+                cx.notify();
+            }))
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_2().border_color(ring))
+            .child(board::title_bar(self, cx));
+        if self.wanted_dialog() != self.open_dialog {
+            let e = cx.entity();
+            window.defer(cx, move |w, cx| e.update(cx, |a, cx| a.sync_dialog(w, cx)));
+        }
+        match self.screen {
+            Screen::Board => root
+                .child(groups::tab_row(self, cx))
+                .children(board::notice(self, cx))
+                .child(board::grid(self, window, cx))
+                .child(bottom_bar::render(self, cx)),
+            Screen::Settings => root.child(settings::render(self, cx)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::{click, open, tap_engine, test_app as app};
     use super::*;
-    use crate::audio::{SharedParams, engine};
-    use crate::config::DeviceNames;
-    use std::sync::Arc;
+    use gpui_kit::TestAppContext;
 
-    fn app(dir: &std::path::Path) -> SoundboardApp {
-        let eng = engine::start(
-            DeviceNames::default(),
-            Vec::new(),
-            Arc::new(SharedParams::default()),
-            Arc::new(|| {}),
+    #[gpui_kit::test]
+    fn devices_button_opens_settings_and_back_returns(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let (view, cx) = open(cx, app(d.path()));
+        click(cx, "devices");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.screen, Screen::Settings);
+            assert!(app.device_lists.is_some(), "device lists loaded");
+        });
+        click(cx, "back");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.screen, Screen::Board);
+            assert!(app.device_lists.is_none(), "device lists dropped");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pin_button_toggles_and_saves(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let (view, cx) = open(cx, app(d.path()));
+        let saved = |cx: &mut gpui_kit::VisualTestContext| {
+            let path = cx.update(|_, cx| view.read(cx).config_path.clone());
+            config::load(&path).into_config().always_on_top
+        };
+        click(cx, "pin");
+        cx.update(|_, cx| assert!(view.read(cx).config.always_on_top));
+        assert!(saved(cx), "saved as pinned");
+        click(cx, "pin");
+        cx.update(|_, cx| assert!(!view.read(cx).config.always_on_top));
+        assert!(!saved(cx), "saved as unpinned");
+    }
+
+    #[gpui_kit::test]
+    fn notice_close_clears_it(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.notice = Some("Couldn't save settings: disk full".into());
+        app.notice_link = Some("https://example.invalid".into());
+        let (view, cx) = open(cx, app);
+        click(cx, "notice-close");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.notice, None);
+            assert_eq!(app.notice_link, None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_pad_sends_play(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        let file = d.path().join("a.wav");
+        std::fs::write(&file, b"").unwrap();
+        app.add_files(vec![file]);
+        let rx = tap_engine(&mut app);
+        let (_view, cx) = open(cx, app);
+        click(cx, "pad-1");
+        assert!(
+            rx.try_iter()
+                .any(|c| matches!(c, EngineCommand::PlayPad(1))),
+            "the click asked the engine to play pad 1"
         );
-        SoundboardApp::new(Config::default(), dir.join("config.json"), eng)
+    }
+
+    #[gpui_kit::test]
+    fn empty_board_shows_hint(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let (_view, cx) = open(cx, app(d.path()));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("pad-1").is_none(), "no pad is drawn");
+        assert!(cx.debug_bounds("empty-hint").is_some(), "the hint is drawn");
+    }
+
+    #[test]
+    fn refresh_interval_cases() {
+        let ms = Duration::from_millis;
+        assert_eq!(refresh_interval(false, false, false), None);
+        assert_eq!(refresh_interval(true, false, false), Some(ms(200)));
+        assert_eq!(refresh_interval(false, true, false), Some(ms(200)));
+        assert_eq!(refresh_interval(true, true, true), Some(ms(100)));
+    }
+
+    #[test]
+    fn close_action_cases() {
+        assert_eq!(close_action(true, false), CloseAction::Hide);
+        assert_eq!(close_action(true, true), CloseAction::Quit);
+        assert_eq!(close_action(false, false), CloseAction::Quit);
+    }
+
+    #[test]
+    fn close_without_tray_allows_close() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.start_capture(HotkeyAction::Stop);
+        assert!(app.close_requested(), "no tray: the window really closes");
+        assert!(app.capture.is_none(), "the capture was cancelled");
+    }
+
+    #[test]
+    fn close_with_tray_hides_instead() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.start_capture(HotkeyAction::Stop);
+        assert!(!app.close_with_tray(true), "the window stays open");
+        assert!(!app.visible, "hidden in the tray");
+        assert!(app.capture.is_none(), "the capture was cancelled");
+        app.quitting = true;
+        assert!(
+            app.close_with_tray(true),
+            "quitting from the tray closes it"
+        );
+    }
+
+    #[test]
+    fn shutdown_stores_mode() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.engine.params.go_live.store(true, Ordering::Relaxed);
+        app.shutdown();
+        let saved = config::load(&app.config_path).into_config();
+        assert_eq!(saved.mode, RoutingMode::GoLive);
+    }
+
+    #[gpui_kit::test]
+    fn tray_show_request_marks_window_visible(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.visible = false;
+        let requests = app.tray_requests.clone();
+        let (view, cx) = open(cx, app);
+        requests.show.store(true, Ordering::Relaxed);
+        cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+        cx.update(|_, cx| assert!(view.read(cx).visible, "shown again"));
+        assert!(!requests.show.load(Ordering::Relaxed), "request handled");
+    }
+
+    #[test]
+    fn wanted_dialog_priority() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        assert_eq!(app.wanted_dialog(), None);
+        app.group_dialog = Some(GroupDialog::New {
+            text: String::new(),
+            error: None,
+        });
+        assert_eq!(app.wanted_dialog(), Some(DialogKind::Group));
+        app.renaming = Some((1, "a".into()));
+        assert_eq!(app.wanted_dialog(), Some(DialogKind::Rename));
+        app.start_capture(HotkeyAction::Stop);
+        assert_eq!(app.wanted_dialog(), Some(DialogKind::Capture));
+    }
+
+    #[test]
+    fn wanted_dialog_puts_update_last() {
+        use update_dialog::tests::{failed_handoff, idle_worker};
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.updater = Some(idle_worker(d.path()));
+        app.handoff = Some(failed_handoff());
+        assert_eq!(app.wanted_dialog(), Some(DialogKind::Update));
+        app.renaming = Some((1, "a".into()));
+        assert_eq!(app.wanted_dialog(), Some(DialogKind::Rename));
+    }
+
+    #[test]
+    fn set_pad_volume_updates_playing_gain() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.add_files(vec![d.path().join("a.wav")]);
+        let id = app.config.pads()[0].id;
+        app.playing = Some(id);
+        app.set_pad_volume(id, 0.25);
+        assert_eq!(app.engine.params.pad_gain.load(), 0.25);
+        assert_eq!(app.config.pad(id).unwrap().volume, 0.25);
+        let saved = config::load(&app.config_path).into_config();
+        assert_eq!(saved.pads()[0].volume, 1.0, "not saved until the drag ends");
+    }
+
+    #[test]
+    fn set_gain_updates_config_and_engine() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.set_gain(Gain::Mic, 0.5);
+        assert_eq!(app.config.volumes.mic, 0.5);
+        assert_eq!(app.engine.params.mic_gain.load(), 0.5);
+        assert!(!app.config_path.exists(), "not saved until the drag ends");
+    }
+
+    #[test]
+    fn progress_cases() {
+        let s = Duration::from_secs;
+        assert_eq!(progress(s(1), Some(s(4))), Some(0.25));
+        assert_eq!(progress(s(5), Some(s(4))), Some(1.0));
+        assert_eq!(progress(s(1), None), None);
+        assert_eq!(progress(s(1), Some(s(0))), None);
     }
 
     #[test]
@@ -519,13 +1162,6 @@ mod tests {
         app.read_only = true;
         app.add_files(vec![d.path().join("a.wav")]);
         assert!(!app.config_path.exists());
-    }
-
-    /// Swap the engine's command channel for one the test can read.
-    fn tap_engine(app: &mut SoundboardApp) -> crossbeam_channel::Receiver<EngineCommand> {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        app.engine.tx = tx;
-        rx
     }
 
     fn sent_stop(rx: &crossbeam_channel::Receiver<EngineCommand>) -> bool {

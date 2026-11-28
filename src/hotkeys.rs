@@ -3,7 +3,6 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 
 use crossbeam_channel::Sender;
-use eframe::egui;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
@@ -215,26 +214,26 @@ pub fn needs_modifier(hk: HotKey) -> bool {
             .intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META)
 }
 
-/// Whether `key` (as egui reported it) is currently held on the numeric keypad.
+/// Whether `key` (as GPUI reported it) is currently held on the numeric keypad.
 #[cfg(windows)]
-pub fn numpad_held(key: egui::Key) -> bool {
-    use egui::Key as N;
+pub fn numpad_held(key: &str) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     let vk = match key {
-        N::Num0 => VK_NUMPAD0,
-        N::Num1 => VK_NUMPAD1,
-        N::Num2 => VK_NUMPAD2,
-        N::Num3 => VK_NUMPAD3,
-        N::Num4 => VK_NUMPAD4,
-        N::Num5 => VK_NUMPAD5,
-        N::Num6 => VK_NUMPAD6,
-        N::Num7 => VK_NUMPAD7,
-        N::Num8 => VK_NUMPAD8,
-        N::Num9 => VK_NUMPAD9,
-        N::Plus => VK_ADD,
-        N::Minus => VK_SUBTRACT,
-        N::Slash => VK_DIVIDE,
-        N::Period => VK_DECIMAL,
+        "0" => VK_NUMPAD0,
+        "1" => VK_NUMPAD1,
+        "2" => VK_NUMPAD2,
+        "3" => VK_NUMPAD3,
+        "4" => VK_NUMPAD4,
+        "5" => VK_NUMPAD5,
+        "6" => VK_NUMPAD6,
+        "7" => VK_NUMPAD7,
+        "8" => VK_NUMPAD8,
+        "9" => VK_NUMPAD9,
+        "+" => VK_ADD,
+        "-" => VK_SUBTRACT,
+        "*" => VK_MULTIPLY,
+        "/" => VK_DIVIDE,
+        "." => VK_DECIMAL,
         _ => return false,
     };
     // SAFETY: GetAsyncKeyState only reads global keyboard state.
@@ -242,146 +241,211 @@ pub fn numpad_held(key: egui::Key) -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn numpad_held(_key: egui::Key) -> bool {
+pub fn numpad_held(_key: &str) -> bool {
     false
 }
 
-fn egui_mods(mods: egui::Modifiers) -> Modifiers {
-    let mut m = Modifiers::empty();
-    if mods.ctrl {
-        m |= Modifiers::CONTROL;
-    }
-    if mods.shift {
-        m |= Modifiers::SHIFT;
-    }
-    if mods.alt {
-        m |= Modifiers::ALT;
-    }
-    m
+/// Keys GPUI never reports as a key press on Windows, by virtual-key code; the capture dialog
+/// polls them instead.
+const POLLED_KEYS: [(u16, Code); 7] = {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    [
+        (VK_PAUSE, Code::Pause),
+        (VK_SCROLL, Code::ScrollLock),
+        (VK_SNAPSHOT, Code::PrintScreen),
+        (VK_MEDIA_PLAY_PAUSE, Code::MediaPlayPause),
+        (VK_MEDIA_STOP, Code::MediaStop),
+        (VK_MEDIA_NEXT_TRACK, Code::MediaTrackNext),
+        (VK_MEDIA_PREV_TRACK, Code::MediaTrackPrevious),
+    ]
+};
+
+/// The shortcut key for a polled virtual-key code; None for every other key.
+pub fn polled_code(vk: u16) -> Option<Code> {
+    POLLED_KEYS.iter().find(|(v, _)| *v == vk).map(|(_, c)| *c)
 }
 
-/// Map a key press captured by egui to a global hotkey; None for keys Windows hotkeys can't use.
-/// `numpad` says whether the key came from the numeric keypad (egui can't tell).
-pub fn from_egui(key: egui::Key, mods: egui::Modifiers, numpad: bool) -> Option<HotKey> {
-    use egui::Key as N;
-    let pad = match key {
-        N::Num0 => Some(Code::Numpad0),
-        N::Num1 => Some(Code::Numpad1),
-        N::Num2 => Some(Code::Numpad2),
-        N::Num3 => Some(Code::Numpad3),
-        N::Num4 => Some(Code::Numpad4),
-        N::Num5 => Some(Code::Numpad5),
-        N::Num6 => Some(Code::Numpad6),
-        N::Num7 => Some(Code::Numpad7),
-        N::Num8 => Some(Code::Numpad8),
-        N::Num9 => Some(Code::Numpad9),
-        N::Plus => Some(Code::NumpadAdd),
-        N::Minus => Some(Code::NumpadSubtract),
-        N::Slash => Some(Code::NumpadDivide),
-        N::Period => Some(Code::NumpadDecimal),
+/// The first polled key that is held down right now, if any.
+#[cfg(windows)]
+pub fn polled_key_down() -> Option<Code> {
+    POLLED_KEYS
+        .iter()
+        .find(|(vk, _)| async_key_down(*vk))
+        .map(|(_, c)| *c)
+}
+
+#[cfg(not(windows))]
+pub fn polled_key_down() -> Option<Code> {
+    None
+}
+
+/// Ctrl, Shift and Alt as held right now.
+#[cfg(windows)]
+pub fn held_modifiers() -> Modifiers {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_SHIFT};
+    let mut mods = Modifiers::empty();
+    mods.set(Modifiers::CONTROL, async_key_down(VK_CONTROL));
+    mods.set(Modifiers::SHIFT, async_key_down(VK_SHIFT));
+    mods.set(Modifiers::ALT, async_key_down(VK_MENU));
+    mods
+}
+
+#[cfg(not(windows))]
+pub fn held_modifiers() -> Modifiers {
+    Modifiers::empty()
+}
+
+#[cfg(windows)]
+fn async_key_down(vk: u16) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // SAFETY: GetAsyncKeyState only reads global keyboard state.
+    (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
+}
+
+/// Map a key press reported by GPUI (`Keystroke::key`, any case) to a global hotkey; None for
+/// keys Windows hotkeys can't use. `numpad` says whether the key came from the numeric keypad.
+/// GPUI reports Shift+digit and Shift+punctuation as the shifted character with shift cleared
+/// ("!" for Shift+1), so those are read back as Shift plus the US-layout key.
+pub fn from_keystroke(key: &str, mods: Modifiers, numpad: bool) -> Option<HotKey> {
+    let mods = mods & (Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT);
+    let key = key.to_ascii_lowercase();
+    let pad = match key.as_str() {
+        "0" => Some(Code::Numpad0),
+        "1" => Some(Code::Numpad1),
+        "2" => Some(Code::Numpad2),
+        "3" => Some(Code::Numpad3),
+        "4" => Some(Code::Numpad4),
+        "5" => Some(Code::Numpad5),
+        "6" => Some(Code::Numpad6),
+        "7" => Some(Code::Numpad7),
+        "8" => Some(Code::Numpad8),
+        "9" => Some(Code::Numpad9),
+        "+" => Some(Code::NumpadAdd),
+        "-" => Some(Code::NumpadSubtract),
+        "*" => Some(Code::NumpadMultiply),
+        "/" => Some(Code::NumpadDivide),
+        "." => Some(Code::NumpadDecimal),
         _ => None,
     };
     if numpad && let Some(code) = pad {
-        return Some(HotKey::new(Some(egui_mods(mods)), code));
+        return Some(HotKey::new(Some(mods), code));
     }
-    use egui::Key as K;
-    let code = match key {
-        K::A => Code::KeyA,
-        K::B => Code::KeyB,
-        K::C => Code::KeyC,
-        K::D => Code::KeyD,
-        K::E => Code::KeyE,
-        K::F => Code::KeyF,
-        K::G => Code::KeyG,
-        K::H => Code::KeyH,
-        K::I => Code::KeyI,
-        K::J => Code::KeyJ,
-        K::K => Code::KeyK,
-        K::L => Code::KeyL,
-        K::M => Code::KeyM,
-        K::N => Code::KeyN,
-        K::O => Code::KeyO,
-        K::P => Code::KeyP,
-        K::Q => Code::KeyQ,
-        K::R => Code::KeyR,
-        K::S => Code::KeyS,
-        K::T => Code::KeyT,
-        K::U => Code::KeyU,
-        K::V => Code::KeyV,
-        K::W => Code::KeyW,
-        K::X => Code::KeyX,
-        K::Y => Code::KeyY,
-        K::Z => Code::KeyZ,
-        // egui doesn't tell numpad digits apart from the top row.
-        K::Num0 => Code::Digit0,
-        K::Num1 => Code::Digit1,
-        K::Num2 => Code::Digit2,
-        K::Num3 => Code::Digit3,
-        K::Num4 => Code::Digit4,
-        K::Num5 => Code::Digit5,
-        K::Num6 => Code::Digit6,
-        K::Num7 => Code::Digit7,
-        K::Num8 => Code::Digit8,
-        K::Num9 => Code::Digit9,
-        K::F1 => Code::F1,
-        K::F2 => Code::F2,
-        K::F3 => Code::F3,
-        K::F4 => Code::F4,
-        K::F5 => Code::F5,
-        K::F6 => Code::F6,
-        K::F7 => Code::F7,
-        K::F8 => Code::F8,
-        K::F9 => Code::F9,
-        K::F10 => Code::F10,
-        K::F11 => Code::F11,
-        K::F12 => Code::F12,
-        K::F13 => Code::F13,
-        K::F14 => Code::F14,
-        K::F15 => Code::F15,
-        K::F16 => Code::F16,
-        K::F17 => Code::F17,
-        K::F18 => Code::F18,
-        K::F19 => Code::F19,
-        K::F20 => Code::F20,
-        K::F21 => Code::F21,
-        K::F22 => Code::F22,
-        K::F23 => Code::F23,
-        K::F24 => Code::F24,
-        K::ArrowUp => Code::ArrowUp,
-        K::ArrowDown => Code::ArrowDown,
-        K::ArrowLeft => Code::ArrowLeft,
-        K::ArrowRight => Code::ArrowRight,
-        K::Space => Code::Space,
-        K::Insert => Code::Insert,
-        K::Delete => Code::Delete,
-        K::Home => Code::Home,
-        K::End => Code::End,
-        K::PageUp => Code::PageUp,
-        K::PageDown => Code::PageDown,
-        K::Enter => Code::Enter,
-        K::Backspace => Code::Backspace,
-        K::Tab => Code::Tab,
-        K::Minus => Code::Minus,
-        K::Equals => Code::Equal,
-        K::Comma => Code::Comma,
-        K::Period => Code::Period,
-        K::Slash => Code::Slash,
-        K::Backslash => Code::Backslash,
-        K::Semicolon => Code::Semicolon,
-        K::Quote => Code::Quote,
-        K::Backtick => Code::Backquote,
-        K::OpenBracket => Code::BracketLeft,
-        K::CloseBracket => Code::BracketRight,
-        K::Pause => Code::Pause,
-        K::ScrollLock => Code::ScrollLock,
-        K::PrintScreen => Code::PrintScreen,
-        K::MediaPlayPause => Code::MediaPlayPause,
-        K::MediaStop => Code::MediaStop,
-        K::MediaTrackNext => Code::MediaTrackNext,
-        K::MediaTrackPrevious => Code::MediaTrackPrevious,
+    let shifted = match key.as_str() {
+        "!" => Some(Code::Digit1),
+        "@" => Some(Code::Digit2),
+        "#" => Some(Code::Digit3),
+        "$" => Some(Code::Digit4),
+        "%" => Some(Code::Digit5),
+        "^" => Some(Code::Digit6),
+        "&" => Some(Code::Digit7),
+        "*" => Some(Code::Digit8),
+        "(" => Some(Code::Digit9),
+        ")" => Some(Code::Digit0),
+        "_" => Some(Code::Minus),
+        "+" => Some(Code::Equal),
+        "<" => Some(Code::Comma),
+        ">" => Some(Code::Period),
+        "?" => Some(Code::Slash),
+        ":" => Some(Code::Semicolon),
+        "\"" => Some(Code::Quote),
+        "~" => Some(Code::Backquote),
+        "{" => Some(Code::BracketLeft),
+        "}" => Some(Code::BracketRight),
+        "|" => Some(Code::Backslash),
+        _ => None,
+    };
+    if let Some(code) = shifted {
+        return Some(HotKey::new(Some(mods | Modifiers::SHIFT), code));
+    }
+    let code = match key.as_str() {
+        "a" => Code::KeyA,
+        "b" => Code::KeyB,
+        "c" => Code::KeyC,
+        "d" => Code::KeyD,
+        "e" => Code::KeyE,
+        "f" => Code::KeyF,
+        "g" => Code::KeyG,
+        "h" => Code::KeyH,
+        "i" => Code::KeyI,
+        "j" => Code::KeyJ,
+        "k" => Code::KeyK,
+        "l" => Code::KeyL,
+        "m" => Code::KeyM,
+        "n" => Code::KeyN,
+        "o" => Code::KeyO,
+        "p" => Code::KeyP,
+        "q" => Code::KeyQ,
+        "r" => Code::KeyR,
+        "s" => Code::KeyS,
+        "t" => Code::KeyT,
+        "u" => Code::KeyU,
+        "v" => Code::KeyV,
+        "w" => Code::KeyW,
+        "x" => Code::KeyX,
+        "y" => Code::KeyY,
+        "z" => Code::KeyZ,
+        "0" => Code::Digit0,
+        "1" => Code::Digit1,
+        "2" => Code::Digit2,
+        "3" => Code::Digit3,
+        "4" => Code::Digit4,
+        "5" => Code::Digit5,
+        "6" => Code::Digit6,
+        "7" => Code::Digit7,
+        "8" => Code::Digit8,
+        "9" => Code::Digit9,
+        "f1" => Code::F1,
+        "f2" => Code::F2,
+        "f3" => Code::F3,
+        "f4" => Code::F4,
+        "f5" => Code::F5,
+        "f6" => Code::F6,
+        "f7" => Code::F7,
+        "f8" => Code::F8,
+        "f9" => Code::F9,
+        "f10" => Code::F10,
+        "f11" => Code::F11,
+        "f12" => Code::F12,
+        "f13" => Code::F13,
+        "f14" => Code::F14,
+        "f15" => Code::F15,
+        "f16" => Code::F16,
+        "f17" => Code::F17,
+        "f18" => Code::F18,
+        "f19" => Code::F19,
+        "f20" => Code::F20,
+        "f21" => Code::F21,
+        "f22" => Code::F22,
+        "f23" => Code::F23,
+        "f24" => Code::F24,
+        "up" => Code::ArrowUp,
+        "down" => Code::ArrowDown,
+        "left" => Code::ArrowLeft,
+        "right" => Code::ArrowRight,
+        "space" => Code::Space,
+        "insert" => Code::Insert,
+        "delete" => Code::Delete,
+        "home" => Code::Home,
+        "end" => Code::End,
+        "pageup" => Code::PageUp,
+        "pagedown" => Code::PageDown,
+        "enter" => Code::Enter,
+        "backspace" => Code::Backspace,
+        "tab" => Code::Tab,
+        "-" => Code::Minus,
+        "=" => Code::Equal,
+        "," => Code::Comma,
+        "." => Code::Period,
+        "/" => Code::Slash,
+        "\\" => Code::Backslash,
+        ";" => Code::Semicolon,
+        "'" => Code::Quote,
+        "`" => Code::Backquote,
+        "[" => Code::BracketLeft,
+        "]" => Code::BracketRight,
         _ => return None,
     };
-    Some(HotKey::new(Some(egui_mods(mods)), code))
+    Some(HotKey::new(Some(mods), code))
 }
 
 /// Registers shortcuts with Windows and sends their actions straight to the engine, so they
@@ -621,34 +685,6 @@ mod tests {
     }
 
     #[test]
-    fn from_egui_maps() {
-        assert_eq!(
-            from_egui(egui::Key::Num1, egui::Modifiers::CTRL, false),
-            Some(hk(Some(Modifiers::CONTROL), Code::Digit1))
-        );
-        assert_eq!(
-            from_egui(egui::Key::F9, egui::Modifiers::NONE, false),
-            Some(hk(None, Code::F9))
-        );
-        assert_eq!(
-            from_egui(
-                egui::Key::A,
-                egui::Modifiers::SHIFT | egui::Modifiers::ALT,
-                false
-            ),
-            Some(hk(Some(Modifiers::SHIFT | Modifiers::ALT), Code::KeyA))
-        );
-        assert_eq!(
-            from_egui(egui::Key::Copy, egui::Modifiers::NONE, false),
-            None
-        );
-        assert_eq!(
-            from_egui(egui::Key::ControlLeft, egui::Modifiers::CTRL, false),
-            None
-        );
-    }
-
-    #[test]
     fn bindings_skip_garbage() {
         let mut cfg = cfg_with_pad("Airhorn", "control+Digit1");
         let bad = cfg.add_pad("bad.wav".into());
@@ -691,31 +727,146 @@ mod tests {
     }
 
     #[test]
-    fn from_egui_numpad_keys() {
+    fn from_keystroke_maps() {
         assert_eq!(
-            from_egui(egui::Key::Num1, egui::Modifiers::CTRL, true),
+            from_keystroke("1", Modifiers::CONTROL, false),
+            Some(hk(Some(Modifiers::CONTROL), Code::Digit1))
+        );
+        assert_eq!(
+            from_keystroke("f9", Modifiers::empty(), false),
+            Some(hk(None, Code::F9))
+        );
+        assert_eq!(
+            from_keystroke("a", Modifiers::SHIFT | Modifiers::ALT, false),
+            Some(hk(Some(Modifiers::SHIFT | Modifiers::ALT), Code::KeyA))
+        );
+        assert_eq!(
+            from_keystroke("A", Modifiers::CONTROL, false),
+            Some(hk(Some(Modifiers::CONTROL), Code::KeyA))
+        );
+        assert_eq!(
+            from_keystroke("a", Modifiers::CONTROL | Modifiers::META, false),
+            Some(hk(Some(Modifiers::CONTROL), Code::KeyA)),
+            "Win is ignored"
+        );
+        assert_eq!(from_keystroke("control", Modifiers::CONTROL, false), None);
+        assert_eq!(from_keystroke("capslock", Modifiers::empty(), false), None);
+        assert_eq!(from_keystroke("escape", Modifiers::empty(), false), None);
+    }
+
+    #[test]
+    fn from_keystroke_shifted_characters() {
+        // GPUI reports Shift+1 as "!" with shift cleared; read it back as the US-layout key.
+        assert_eq!(
+            from_keystroke("!", Modifiers::CONTROL, false),
+            Some(hk(
+                Some(Modifiers::CONTROL | Modifiers::SHIFT),
+                Code::Digit1
+            ))
+        );
+        assert_eq!(
+            from_keystroke("+", Modifiers::empty(), false),
+            Some(hk(Some(Modifiers::SHIFT), Code::Equal))
+        );
+        for (key, code) in [
+            ("@", Code::Digit2),
+            ("#", Code::Digit3),
+            ("$", Code::Digit4),
+            ("%", Code::Digit5),
+            ("^", Code::Digit6),
+            ("&", Code::Digit7),
+            ("*", Code::Digit8),
+            ("(", Code::Digit9),
+            (")", Code::Digit0),
+            ("_", Code::Minus),
+            ("<", Code::Comma),
+            (">", Code::Period),
+            ("?", Code::Slash),
+            (":", Code::Semicolon),
+            ("\"", Code::Quote),
+            ("~", Code::Backquote),
+            ("{", Code::BracketLeft),
+            ("}", Code::BracketRight),
+            ("|", Code::Backslash),
+        ] {
+            assert_eq!(
+                from_keystroke(key, Modifiers::ALT, false),
+                Some(hk(Some(Modifiers::ALT | Modifiers::SHIFT), code)),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_keystroke_numpad_keys() {
+        assert_eq!(
+            from_keystroke("1", Modifiers::CONTROL, true),
             Some(hk(Some(Modifiers::CONTROL), Code::Numpad1))
         );
         assert_eq!(
-            from_egui(egui::Key::Num0, egui::Modifiers::NONE, true),
+            from_keystroke("0", Modifiers::empty(), true),
             Some(hk(None, Code::Numpad0))
         );
+        for (key, code) in [
+            ("+", Code::NumpadAdd),
+            ("-", Code::NumpadSubtract),
+            ("/", Code::NumpadDivide),
+            (".", Code::NumpadDecimal),
+            ("*", Code::NumpadMultiply),
+        ] {
+            assert_eq!(
+                from_keystroke(key, Modifiers::empty(), true),
+                Some(hk(None, code)),
+                "{key}"
+            );
+        }
         assert_eq!(
-            from_egui(egui::Key::Plus, egui::Modifiers::NONE, true),
-            Some(hk(None, Code::NumpadAdd))
+            from_keystroke("a", Modifiers::empty(), true),
+            Some(hk(None, Code::KeyA))
         );
-        assert_eq!(
-            from_egui(egui::Key::Minus, egui::Modifiers::NONE, true),
-            Some(hk(None, Code::NumpadSubtract))
-        );
-        assert_eq!(
-            from_egui(egui::Key::Slash, egui::Modifiers::NONE, true),
-            Some(hk(None, Code::NumpadDivide))
-        );
-        assert_eq!(
-            from_egui(egui::Key::Period, egui::Modifiers::NONE, true),
-            Some(hk(None, Code::NumpadDecimal))
-        );
+    }
+
+    #[test]
+    fn from_keystroke_covers_named_keys() {
+        for (key, code) in [
+            ("up", Code::ArrowUp),
+            ("pagedown", Code::PageDown),
+            ("[", Code::BracketLeft),
+            ("\\", Code::Backslash),
+            ("`", Code::Backquote),
+            ("f24", Code::F24),
+            ("space", Code::Space),
+        ] {
+            assert_eq!(
+                from_keystroke(key, Modifiers::empty(), false),
+                Some(hk(None, code)),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn polled_code_maps_keys_gpui_never_reports() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        for (vk, code) in [
+            (VK_PAUSE, Code::Pause),
+            (VK_SCROLL, Code::ScrollLock),
+            (VK_SNAPSHOT, Code::PrintScreen),
+            (VK_MEDIA_PLAY_PAUSE, Code::MediaPlayPause),
+            (VK_MEDIA_STOP, Code::MediaStop),
+            (VK_MEDIA_NEXT_TRACK, Code::MediaTrackNext),
+            (VK_MEDIA_PREV_TRACK, Code::MediaTrackPrevious),
+        ] {
+            assert_eq!(polled_code(vk), Some(code), "{code:?}");
+        }
+        assert_eq!(polled_code(VK_F9), None, "GPUI reports F9 itself");
+        assert_eq!(polled_code(VK_A), None);
+    }
+
+    #[test]
+    fn numpad_held_ignores_other_keys() {
+        assert!(!numpad_held("a"));
+        assert!(!numpad_held("f9"));
     }
 
     #[test]

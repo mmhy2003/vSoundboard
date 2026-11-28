@@ -23,6 +23,18 @@ pub struct Config {
     pub last_run_version: Option<String>,
     /// Keep the window above other windows.
     pub always_on_top: bool,
+    /// System, Light or Dark.
+    pub theme: ThemeChoice,
+}
+
+/// Light or dark look; System follows Windows.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -64,6 +76,7 @@ impl Default for Config {
             updates: UpdateSettings::default(),
             last_run_version: None,
             always_on_top: false,
+            theme: ThemeChoice::System,
         }
     }
 }
@@ -581,6 +594,30 @@ mod tests {
         };
         save(&path, &cfg).unwrap();
         assert!(load(&path).into_config().always_on_top);
+    }
+
+    #[test]
+    fn theme_defaults_to_system() {
+        assert_eq!(Config::default().theme, ThemeChoice::System);
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.theme, ThemeChoice::System);
+    }
+
+    #[test]
+    fn theme_round_trips_lowercase() {
+        assert_eq!(
+            serde_json::to_string(&ThemeChoice::Dark).unwrap(),
+            "\"dark\""
+        );
+        let (_d, path) = tmp();
+        let cfg = Config {
+            theme: ThemeChoice::Light,
+            ..Config::default()
+        };
+        save(&path, &cfg).unwrap();
+        assert_eq!(load(&path).into_config().theme, ThemeChoice::Light);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""theme": "light""#), "{text}");
     }
 
     #[test]
