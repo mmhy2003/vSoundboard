@@ -376,7 +376,11 @@ mod tests {
             Arc::new(|| {}),
             timing,
         );
-        std::thread::sleep(Duration::from_millis(400));
+        // A loaded machine can delay the worker thread, so wait for the cleanup, not a fixed time.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while dir.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(!dir.exists(), "leftover download folder should be gone");
     }
 }

@@ -17,6 +17,7 @@ You need:
 
 - **Rust**, stable, with the MSVC toolchain (`rustup default stable-msvc`);
 - the **Visual Studio C++ Build Tools**, with the "Desktop development with C++" workload;
+- **CMake**, on PATH (GPUI's build needs it);
 - **GNU Make**, used for the shortcuts below;
 - [**Inno Setup 7**](https://jrsoftware.org/isinfo.php), with `iscc` on PATH, if you want to build the installer;
 - [**VB-Cable**](https://vb-audio.com/Cable/), to try the audio path for real.
@@ -55,7 +56,7 @@ cargo run
 | Path | What's there |
 |------|--------------|
 | `src/audio/` | Audio engine: devices, mic passthrough with clock-drift correction, mixing, decoding, the player |
-| `src/ui/` | The egui window: pad grid, bottom bar, Devices screen, dialogs |
+| `src/ui/` | The GPUI window: pad grid, bottom bar, Devices screen, dialogs |
 | `src/update/` | Update checks, verified downloads, and the handoff to the installer |
 | `src/config.rs` | Settings file (`%APPDATA%\vSoundboard\config.json`) |
 | `src/hotkeys.rs` | Global shortcuts |
@@ -63,9 +64,11 @@ cargo run
 | `.github/workflows/` | CI and release pipelines |
 | `docs/superpowers/` | Design documents and implementation plans for each feature |
 
+The UI keeps state and actions in `SoundboardApp` (`src/ui/mod.rs`) and draws it with GPUI Kit components in the other `src/ui/` files. Win32 calls on the window (hide, show, always on top) live only in `src/ui/window.rs`.
+
 ## Releases
 
-Maintainers make releases by bumping the version in `Cargo.toml` on `develop`, merging into `main`, and tagging `vX.Y.Z`. The tag builds the installer and publishes the GitHub Release; see `CLAUDE.md` for the exact steps. You don't need to bump versions in pull requests.
+Maintainers make releases by bumping the version in `Cargo.toml` on `develop`, merging into `main`, and tagging `vX.Y.Z`. The tag builds the installer and publishes the GitHub Release; see `AGENTS.md` for the exact steps. You don't need to bump versions in pull requests.
 
 ## License
 

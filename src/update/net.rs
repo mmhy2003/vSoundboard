@@ -288,20 +288,26 @@ mod tests {
     #[test]
     fn cancel_stops_download() {
         let data = body(200_000);
+        // A full download would take 20 s, so even a heavily loaded machine cancels mid-way.
         let base = serve(vec![Reply {
-            delay_per_kb: Duration::from_millis(10),
+            delay_per_kb: Duration::from_millis(100),
             ..Reply::ok(data.clone())
         }]);
         let d = tempfile::tempdir().unwrap();
         let dest = d.path().join("setup.exe");
         let cancel = AtomicBool::new(false);
+        let done = AtomicU64::new(0);
         let u = update_for(format!("{base}/s"), &data);
         let res = std::thread::scope(|s| {
             s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(50));
+                // Cancel once the download is under way (or after 10 s, so a failed one can't hang).
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while done.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 cancel.store(true, Ordering::Relaxed);
             });
-            download(&u, &dest, &AtomicU64::new(0), &cancel)
+            download(&u, &dest, &done, &cancel)
         });
         assert_eq!(res, Err("Cancelled".to_string()));
         assert!(!dest.exists());

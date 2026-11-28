@@ -11,3 +11,7 @@
 4. The `v*` tag triggers `.github/workflows/release.yml`, which checks the tag against `Cargo.toml`, builds the installer and publishes a GitHub Release.
 
 Pushes to `develop` (and pull requests) run `.github/workflows/ci.yml`, which builds a test installer you can download from the run's Artifacts.
+
+## UI
+- The window is drawn with GPUI and GPUI Kit. `gpui-kit` is pinned exactly (`=x.y.z` in `Cargo.toml`); bump it only on purpose, in its own change, and re-test the window by hand.
+- Don't add egui or other UI frameworks.

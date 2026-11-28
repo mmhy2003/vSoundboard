@@ -1,15 +1,15 @@
 //! System tray icon. Its handlers run outside the UI loop (the window may be hidden), so they only
-//! set flags and wake the app; `SoundboardApp::logic` acts on them.
+//! set flags and wake the app; `SoundboardApp::tick` acts on them.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::Sender;
-use eframe::egui;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::audio::engine::EngineCommand;
+use crate::ui::Wake;
 
 #[derive(Default)]
 pub struct TrayRequests {
@@ -24,7 +24,7 @@ fn icon() -> Icon {
 
 /// Create the tray icon. Must run on the UI thread; keep the returned icon alive.
 pub fn install(
-    ctx: egui::Context,
+    wake: Wake,
     engine_tx: Sender<EngineCommand>,
     requests: Arc<TrayRequests>,
 ) -> Result<TrayIcon, String> {
@@ -44,7 +44,7 @@ pub fn install(
         .map_err(|e| e.to_string())?;
 
     let (show_id, stop_id, quit_id) = (show.id().clone(), stop.id().clone(), quit.id().clone());
-    let (req, wake) = (requests.clone(), ctx.clone());
+    let (req, menu_wake) = (requests.clone(), wake.clone());
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
         if e.id == show_id {
             req.show.store(true, Ordering::Relaxed);
@@ -53,7 +53,7 @@ pub fn install(
         } else if e.id == quit_id {
             req.quit.store(true, Ordering::Relaxed);
         }
-        wake.request_repaint();
+        let _ = menu_wake.unbounded_send(());
     }));
     TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
         if let TrayIconEvent::Click {
@@ -63,7 +63,7 @@ pub fn install(
         } = e
         {
             requests.show.store(true, Ordering::Relaxed);
-            ctx.request_repaint();
+            let _ = wake.unbounded_send(());
         }
     }));
     Ok(tray)
