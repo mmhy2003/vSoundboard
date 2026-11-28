@@ -19,6 +19,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # GPUI's build needs CMake on PATH; fail here, clearly, if the runner image ever drops it.
+      - name: CMake
+        run: cmake --version
+
       - name: Format
         run: cargo fmt -- --check
 
