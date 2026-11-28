@@ -18,6 +18,7 @@ use std::time::Duration;
 use eframe::egui;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -100,6 +101,17 @@ pub struct Widgets {
     focus: FocusHandle,
     /// The name field of the open Rename sound / group dialog.
     name_input: Option<Entity<InputState>>,
+    /// The bottom bar's Sounds and Mic volume sliders.
+    sounds: Entity<SliderState>,
+    mic: Entity<SliderState>,
+}
+
+/// The volumes a slider sets, besides each pad's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gain {
+    Sounds,
+    Mic,
+    Monitor,
 }
 
 /// The dialogs the window can show, one at a time.
@@ -221,10 +233,41 @@ impl SoundboardApp {
     pub fn init_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let sounds = self.gain_slider(Gain::Sounds, self.config.volumes.sounds, cx);
+        let mic = self.gain_slider(Gain::Mic, self.config.volumes.mic, cx);
         self.widgets = Some(Widgets {
             focus,
             name_input: None,
+            sounds,
+            mic,
         });
+    }
+
+    /// A 0..=1 volume slider: moving it sets `gain`, letting go saves.
+    fn gain_slider(&self, gain: Gain, value: f32, cx: &mut Context<Self>) -> Entity<SliderState> {
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.01)
+                .default_value(value)
+        });
+        cx.subscribe(&slider, move |app, _, e: &SliderEvent, cx| {
+            match e {
+                SliderEvent::Change(v) => app.set_gain(gain, v.start()),
+                SliderEvent::Release(_) => app.persist(),
+            }
+            cx.notify();
+        })
+        .detach();
+        slider
+    }
+
+    /// The bottom bar's (Sounds, Mic) sliders, once the view is in a window.
+    pub(crate) fn gain_sliders(&self) -> Option<(Entity<SliderState>, Entity<SliderState>)> {
+        self.widgets
+            .as_ref()
+            .map(|w| (w.sounds.clone(), w.mic.clone()))
     }
 
     /// The dialog the state asks for, in priority order Capture > Rename > Group > Update.
@@ -479,6 +522,23 @@ impl SoundboardApp {
         }
     }
 
+    /// Change a volume while its slider moves; saving waits for the drag to end.
+    pub fn set_gain(&mut self, gain: Gain, v: f32) {
+        let (setting, param) = match gain {
+            Gain::Sounds => (
+                &mut self.config.volumes.sounds,
+                &self.engine.params.sounds_gain,
+            ),
+            Gain::Mic => (&mut self.config.volumes.mic, &self.engine.params.mic_gain),
+            Gain::Monitor => (
+                &mut self.config.volumes.monitor,
+                &self.engine.params.monitor_gain,
+            ),
+        };
+        *setting = v;
+        param.store(v);
+    }
+
     pub fn remove_pad(&mut self, id: u64) {
         if self.playing == Some(id) {
             self.engine.send(EngineCommand::Stop);
@@ -697,7 +757,8 @@ impl Render for SoundboardApp {
             Screen::Board => root
                 .child(groups::tab_row(self, cx))
                 .children(board::notice(self, cx))
-                .child(board::grid(self, window, cx)),
+                .child(board::grid(self, window, cx))
+                .child(bottom_bar::render(self, cx)),
             // The device cards go under the header (step 11).
             Screen::Settings => root.child(
                 h_flex()
@@ -820,6 +881,16 @@ mod tests {
         assert_eq!(app.config.pad(id).unwrap().volume, 0.25);
         let saved = config::load(&app.config_path).into_config();
         assert_eq!(saved.pads()[0].volume, 1.0, "not saved until the drag ends");
+    }
+
+    #[test]
+    fn set_gain_updates_config_and_engine() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.set_gain(Gain::Mic, 0.5);
+        assert_eq!(app.config.volumes.mic, 0.5);
+        assert_eq!(app.engine.params.mic_gain.load(), 0.5);
+        assert!(!app.config_path.exists(), "not saved until the drag ends");
     }
 
     #[test]

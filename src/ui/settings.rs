@@ -1,6 +1,6 @@
 use eframe::egui;
 
-use super::{Screen, SoundboardApp};
+use super::{Gain, Screen, SoundboardApp};
 use crate::audio::devices::{self, DeviceState, find_cable};
 use crate::audio::engine::EngineCommand;
 use crate::autostart;
@@ -151,8 +151,7 @@ pub fn show(app: &mut SoundboardApp, ui: &mut egui::Ui) {
                 let mut v = app.config.volumes.monitor;
                 let r = ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false));
                 if r.changed() {
-                    app.config.volumes.monitor = v;
-                    app.engine.params.monitor_gain.store(v);
+                    app.set_gain(Gain::Monitor, v);
                 }
                 if r.drag_stopped() || (r.changed() && !r.dragged()) {
                     app.persist();
