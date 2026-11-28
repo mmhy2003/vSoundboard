@@ -1,9 +1,99 @@
-use eframe::egui::{self, Color32, DragAndDrop, RichText, Vec2};
+use std::sync::{Arc, LazyLock};
 
-use super::{SUPPORTED_EXTENSIONS, Screen, SoundboardApp, grid_columns};
+use eframe::egui::{self, Color32, DragAndDrop, RichText, Vec2};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{ActiveTheme, Selectable, TitleBar, h_flex};
+use gpui_kit::{Context, Image, ImageFormat, IntoElement, ParentElement, Styled, div, img, px};
+
+use super::{SUPPORTED_EXTENSIONS, Screen, SoundboardApp, TestId, grid_columns};
 use crate::hotkeys::{self, HotkeyAction};
 
 const PAD_SIZE: Vec2 = Vec2::new(140.0, 64.0);
+
+static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../../assets/logo.png").to_vec(),
+    ))
+});
+
+/// The window's own title bar: logo, name, the 📌 pin toggle and "⚙ Devices".
+pub(super) fn title_bar(app: &SoundboardApp, cx: &mut Context<SoundboardApp>) -> impl IntoElement {
+    let pinned = app.config.always_on_top;
+    TitleBar::new()
+        .child(
+            h_flex()
+                .gap_2()
+                .child(img(LOGO.clone()).size(px(18.)))
+                .child("vSoundboard"),
+        )
+        .child(
+            h_flex()
+                .gap_1()
+                .pr_2()
+                .child(
+                    Button::new("pin")
+                        .ghost()
+                        .label("📌")
+                        .selected(pinned)
+                        .tooltip("Keep vSoundboard above other windows")
+                        .test_id("pin")
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.pin_window(!pinned);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("devices")
+                        .ghost()
+                        .label("⚙ Devices")
+                        .test_id("devices")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.screen = Screen::Settings;
+                            cx.notify();
+                        })),
+                ),
+        )
+}
+
+/// The warning strip under the tabs, while there is a notice.
+pub(super) fn notice(
+    app: &SoundboardApp,
+    cx: &mut Context<SoundboardApp>,
+) -> Option<impl IntoElement> {
+    let text = app.notice.clone()?;
+    let (radius, warning) = (cx.theme().radius, cx.theme().warning);
+    Some(
+        h_flex()
+            .mx_3()
+            .mt_2()
+            .px_3()
+            .py_1()
+            .gap_2()
+            .rounded(radius)
+            .border_l_4()
+            .border_color(warning)
+            .bg(warning.opacity(0.15))
+            .child(div().flex_1().child(text))
+            .children(app.notice_link.clone().map(|link| {
+                Button::new("notice-open")
+                    .link()
+                    .label("Open")
+                    .on_click(move |_, _, cx| cx.open_url(&link))
+            }))
+            .child(
+                Button::new("notice-close")
+                    .ghost()
+                    .label("✕")
+                    .test_id("notice-close")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.notice = None;
+                        app.notice_link = None;
+                        cx.notify();
+                    })),
+            ),
+    )
+}
 
 pub fn show(app: &mut SoundboardApp, ui: &mut egui::Ui) {
     egui::Panel::top("top_bar").show(ui, |ui| {

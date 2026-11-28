@@ -3,6 +3,8 @@ mod bottom_bar;
 mod capture;
 mod groups;
 mod settings;
+#[cfg(test)]
+mod test_support;
 pub mod theme;
 mod update_dialog;
 pub mod window;
@@ -14,6 +16,12 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use eframe::egui;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::{
+    App, Context, Div, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    Styled, Window, div,
+};
 
 use crate::audio::engine::{EngineCommand, EngineEvent, EngineHandle};
 use crate::audio::player::PlayerEvent;
@@ -74,6 +82,46 @@ pub struct SoundboardApp {
     pub notice_link: Option<String>,
     /// Last frame the download progress was on screen (decides whether to install right away).
     pub download_watched: Option<std::time::Instant>,
+    /// The GPUI Kit controls that keep state between frames; None until `init_view`.
+    widgets: Option<Widgets>,
+    /// The Win32 handle of the GPUI window, once it is open.
+    pub hwnd: Option<isize>,
+}
+
+/// GPUI Kit controls with their own state (sliders, selects, inputs), made once per window.
+pub struct Widgets {}
+
+/// A stable id for UI tests to find an element by; does nothing outside tests.
+pub(crate) trait TestId: Sized {
+    fn test_id(self, id: impl Into<String>) -> Self;
+}
+
+impl<E: InteractiveElement> TestId for E {
+    #[cfg(test)]
+    fn test_id(self, id: impl Into<String>) -> Self {
+        let id = id.into();
+        self.debug_selector(move || id)
+    }
+
+    #[cfg(not(test))]
+    fn test_id(self, _id: impl Into<String>) -> Self {
+        self
+    }
+}
+
+/// A shortcut label drawn as a small mono keycap ("Ctrl+1", "—").
+pub fn keycap(label: impl Into<SharedString>, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .px_1p5()
+        .rounded(theme.radius * 0.5)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.muted)
+        .text_color(theme.muted_foreground)
+        .font_family(theme.mono_font_family.clone())
+        .text_xs()
+        .child(label.into())
 }
 
 /// The pad table the engine needs: (id, file, volume).
@@ -137,7 +185,14 @@ impl SoundboardApp {
             handoff: None,
             notice_link: None,
             download_watched: None,
+            widgets: None,
+            hwnd: None,
         }
+    }
+
+    /// Makes the window's stateful controls; call once when the view is put in a window.
+    pub fn init_view(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.widgets = Some(Widgets {});
     }
 
     /// Install the tray icon; call on the UI thread.
@@ -218,6 +273,15 @@ impl SoundboardApp {
     pub fn set_always_on_top(&mut self, ctx: &egui::Context, on: bool) {
         self.config.always_on_top = on;
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(window_level(on)));
+        self.persist();
+    }
+
+    /// Pin the GPUI window above other windows (or unpin it); remembered between restarts.
+    pub fn pin_window(&mut self, on: bool) {
+        self.config.always_on_top = on;
+        if let Some(h) = self.hwnd {
+            window::set_topmost(h, on);
+        }
         self.persist();
     }
 
@@ -444,21 +508,85 @@ impl eframe::App for SoundboardApp {
     }
 }
 
+impl Render for SoundboardApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (bg, fg) = (cx.theme().background, cx.theme().foreground);
+        let root = v_flex()
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .child(board::title_bar(self, cx));
+        match self.screen {
+            // The pad grid goes in the placeholder (step 7).
+            Screen::Board => root.children(board::notice(self, cx)).child(div().flex_1()),
+            // The device cards go under the header (step 11).
+            Screen::Settings => root.child(
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_3()
+                    .child(
+                        Button::new("back")
+                            .ghost()
+                            .label("← Back")
+                            .test_id("back")
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.screen = Screen::Board;
+                                app.device_lists = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().text_lg().child("Devices")),
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::{click, open, tap_engine, test_app as app};
     use super::*;
-    use crate::audio::{SharedParams, engine};
-    use crate::config::DeviceNames;
-    use std::sync::Arc;
+    use gpui_kit::TestAppContext;
 
-    fn app(dir: &std::path::Path) -> SoundboardApp {
-        let eng = engine::start(
-            DeviceNames::default(),
-            Vec::new(),
-            Arc::new(SharedParams::default()),
-            Arc::new(|| {}),
-        );
-        SoundboardApp::new(Config::default(), dir.join("config.json"), eng)
+    #[gpui_kit::test]
+    fn devices_button_opens_settings_and_back_returns(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let (view, cx) = open(cx, app(d.path()));
+        click(cx, "devices");
+        cx.update(|_, cx| assert_eq!(view.read(cx).screen, Screen::Settings));
+        click(cx, "back");
+        cx.update(|_, cx| assert_eq!(view.read(cx).screen, Screen::Board));
+    }
+
+    #[gpui_kit::test]
+    fn pin_button_toggles_and_saves(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let (view, cx) = open(cx, app(d.path()));
+        let saved = |cx: &mut gpui_kit::VisualTestContext| {
+            let path = cx.update(|_, cx| view.read(cx).config_path.clone());
+            config::load(&path).into_config().always_on_top
+        };
+        click(cx, "pin");
+        cx.update(|_, cx| assert!(view.read(cx).config.always_on_top));
+        assert!(saved(cx), "saved as pinned");
+        click(cx, "pin");
+        cx.update(|_, cx| assert!(!view.read(cx).config.always_on_top));
+        assert!(!saved(cx), "saved as unpinned");
+    }
+
+    #[gpui_kit::test]
+    fn notice_close_clears_it(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        app.notice = Some("Couldn't save settings: disk full".into());
+        app.notice_link = Some("https://example.invalid".into());
+        let (view, cx) = open(cx, app);
+        click(cx, "notice-close");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.notice, None);
+            assert_eq!(app.notice_link, None);
+        });
     }
 
     #[test]
@@ -521,13 +649,6 @@ mod tests {
         app.read_only = true;
         app.add_files(vec![d.path().join("a.wav")]);
         assert!(!app.config_path.exists());
-    }
-
-    /// Swap the engine's command channel for one the test can read.
-    fn tap_engine(app: &mut SoundboardApp) -> crossbeam_channel::Receiver<EngineCommand> {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        app.engine.tx = tx;
-        rx
     }
 
     fn sent_stop(rx: &crossbeam_channel::Receiver<EngineCommand>) -> bool {
