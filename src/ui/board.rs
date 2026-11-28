@@ -2,10 +2,17 @@ use std::sync::{Arc, LazyLock};
 
 use eframe::egui::{self, Color32, DragAndDrop, RichText, Vec2};
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Selectable, TitleBar, h_flex};
-use gpui_kit::{Context, Image, ImageFormat, IntoElement, ParentElement, Styled, div, img, px};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Selectable, TitleBar, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AnyElement, AppContext, Context, Image, ImageFormat, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, img, px,
+    relative,
+};
 
-use super::{SUPPORTED_EXTENSIONS, Screen, SoundboardApp, TestId, grid_columns};
+use super::{SUPPORTED_EXTENSIONS, Screen, SoundboardApp, TestId, grid_columns, keycap, progress};
+use crate::config::Pad;
 use crate::hotkeys::{self, HotkeyAction};
 
 const PAD_SIZE: Vec2 = Vec2::new(140.0, 64.0);
@@ -93,6 +100,197 @@ pub(super) fn notice(
                     })),
             ),
     )
+}
+
+/// What a pad drag carries; also drawn as the card that follows the pointer.
+#[derive(Clone)]
+pub struct PadDrag {
+    pub id: u64,
+    pub from: usize,
+    pub name: SharedString,
+}
+
+impl Render for PadDrag {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .w(px(PAD_SIZE.x))
+            .h(px(PAD_SIZE.y))
+            .p_2()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme.radius)
+            .bg(theme.primary)
+            .text_color(theme.primary_foreground)
+            .text_sm()
+            .line_clamp(2)
+            .child(self.name.clone())
+    }
+}
+
+/// The pad cards of the selected group, or a hint when it has none.
+pub(super) fn grid(
+    app: &SoundboardApp,
+    window: &Window,
+    cx: &mut Context<SoundboardApp>,
+) -> AnyElement {
+    if app.config.pads().is_empty() {
+        return div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_3()
+            .text_color(cx.theme().muted_foreground)
+            .child(
+                div()
+                    .test_id("empty-hint")
+                    .child("Drop MP3, WAV, OGG or FLAC files here, or click “+ Add sound”."),
+            )
+            .into_any_element();
+    }
+    let cols = grid_columns(f32::from(window.viewport_size().width) - 24.0);
+    let (radius, accent) = (cx.theme().radius, cx.theme().primary);
+    let cards: Vec<AnyElement> = app
+        .config
+        .pads()
+        .iter()
+        .enumerate()
+        .map(|(index, pad)| pad_card(app, index, pad, cx))
+        .collect();
+    v_flex()
+        .id("pads")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_3()
+        .gap_2()
+        .child(div().grid().grid_cols(cols as u16).gap_2().children(cards))
+        // Dropping in the space after the last pad moves it to the end.
+        .child(
+            div()
+                .id("pad-end")
+                .flex_1()
+                .min_h(px(PAD_SIZE.y))
+                .rounded(radius)
+                .drag_over::<PadDrag>(move |s, _, _, _| s.border_2().border_color(accent))
+                .on_drop(cx.listener(|app, d: &PadDrag, _, cx| {
+                    app.move_pad(d.id, usize::MAX);
+                    cx.notify();
+                })),
+        )
+        .into_any_element()
+}
+
+/// One pad: click plays, drag moves it, a drop on it puts the dragged pad here.
+fn pad_card(
+    app: &SoundboardApp,
+    index: usize,
+    pad: &Pad,
+    cx: &mut Context<SoundboardApp>,
+) -> AnyElement {
+    let id = pad.id;
+    let name: SharedString = pad.name.clone().into();
+    let shortcut = pad
+        .hotkey
+        .as_deref()
+        .and_then(hotkeys::parse)
+        .map(hotkeys::label)
+        .unwrap_or_else(|| "—".into());
+    let error = app.pad_errors.get(&id).cloned();
+    let playing = app.playing == Some(id);
+    let done = match *app.engine.position.lock().unwrap() {
+        Some((p, elapsed, total)) if playing && p == id => progress(elapsed, total),
+        _ => None,
+    };
+    let theme = cx.theme();
+    let (accent, warning, group) = (theme.primary, theme.warning, format!("pad-{id}"));
+    // The marker shows on the side where the dragged pad would land.
+    let marker = app.drag_from.filter(|&from| from != index).map(|from| {
+        let line = div().absolute().top_0().bottom_0().w(px(3.)).rounded_sm();
+        let line = if marker_after(from, index) {
+            line.right(px(-6.))
+        } else {
+            line.left(px(-6.))
+        };
+        line.group_drag_over::<PadDrag>(group.clone(), move |s| s.bg(accent))
+    });
+    let weak = cx.entity().downgrade();
+    let drag = PadDrag {
+        id,
+        from: index,
+        name: name.clone(),
+    };
+    div()
+        .id(SharedString::from(group.clone()))
+        .group(group.clone())
+        .test_id(group.clone())
+        .relative()
+        .min_h(px(PAD_SIZE.y))
+        .p_2()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .gap_1()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(if playing { accent } else { theme.border })
+        .bg(theme.secondary)
+        .hover(|s| s.bg(theme.secondary_hover))
+        .cursor_pointer()
+        .when(error.is_some(), |s| s.text_color(theme.muted_foreground))
+        .when(app.drag_from == Some(index), |s| s.opacity(0.4))
+        .child(div().text_sm().line_clamp(2).child(name))
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_1()
+                .when(error.is_some(), |s| {
+                    s.child(Icon::new(IconName::TriangleAlert).text_color(warning))
+                })
+                .child(keycap(shortcut, cx)),
+        )
+        .children(done.map(|f| {
+            div()
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .h(px(3.))
+                .w(relative(f))
+                .bg(accent)
+        }))
+        .children(marker)
+        .when_some(error, |s, msg| {
+            s.tooltip(move |window, cx| Tooltip::new(msg.clone()).build(window, cx))
+        })
+        .on_click(cx.listener(move |app, _, _, cx| {
+            app.play(id);
+            cx.notify();
+        }))
+        .on_drag(drag, move |d, _, window, cx| {
+            // Remember where the drag started (dims the card, places the marker) and take
+            // focus so Esc reaches the board.
+            let focus = weak
+                .update(cx, |app, cx| {
+                    app.drag_from = Some(d.from);
+                    cx.notify();
+                    app.focus_handle()
+                })
+                .ok()
+                .flatten();
+            if let Some(focus) = focus {
+                window.focus(&focus, cx);
+            }
+            cx.new(|_| d.clone())
+        })
+        .on_drop(cx.listener(move |app, d: &PadDrag, _, cx| {
+            if d.id != id {
+                app.move_pad(d.id, index);
+            }
+            cx.notify();
+        }))
+        .into_any_element()
 }
 
 pub fn show(app: &mut SoundboardApp, ui: &mut egui::Ui) {

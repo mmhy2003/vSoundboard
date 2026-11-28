@@ -18,9 +18,10 @@ use std::time::Duration;
 use eframe::egui;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, Context, Div, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    Styled, Window, div,
+    App, Context, Div, ExternalPaths, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, SharedString, Styled, Window, div,
 };
 
 use crate::audio::engine::{EngineCommand, EngineEvent, EngineHandle};
@@ -86,10 +87,15 @@ pub struct SoundboardApp {
     widgets: Option<Widgets>,
     /// The Win32 handle of the GPUI window, once it is open.
     pub hwnd: Option<isize>,
+    /// Index of the pad being dragged to a new place, while a drag is under way.
+    pub drag_from: Option<usize>,
 }
 
 /// GPUI Kit controls with their own state (sliders, selects, inputs), made once per window.
-pub struct Widgets {}
+pub struct Widgets {
+    /// Focus for the board itself, so it hears Esc during a pad drag.
+    focus: FocusHandle,
+}
 
 /// A stable id for UI tests to find an element by; does nothing outside tests.
 pub(crate) trait TestId: Sized {
@@ -146,6 +152,12 @@ pub fn grid_columns(available_width: f32) -> usize {
     (((available_width + GAP) / (PAD + GAP)).floor() as usize).max(1)
 }
 
+/// How far through the sound playback is, 0..=1; None when its length is unknown.
+pub fn progress(elapsed: Duration, total: Option<Duration>) -> Option<f32> {
+    let total = total.filter(|t| !t.is_zero())?;
+    Some((elapsed.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0))
+}
+
 /// "1:05", "12:00", "1:02:03"
 pub fn format_time(d: Duration) -> String {
     let s = d.as_secs();
@@ -187,12 +199,20 @@ impl SoundboardApp {
             download_watched: None,
             widgets: None,
             hwnd: None,
+            drag_from: None,
         }
     }
 
     /// Makes the window's stateful controls; call once when the view is put in a window.
-    pub fn init_view(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.widgets = Some(Widgets {});
+    pub fn init_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        self.widgets = Some(Widgets { focus });
+    }
+
+    /// The board's own focus, once the view is in a window.
+    pub(crate) fn focus_handle(&self) -> Option<FocusHandle> {
+        self.widgets.as_ref().map(|w| w.focus.clone())
     }
 
     /// Install the tray icon; call on the UI thread.
@@ -509,16 +529,36 @@ impl eframe::App for SoundboardApp {
 }
 
 impl Render for SoundboardApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (bg, fg) = (cx.theme().background, cx.theme().foreground);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() {
+            self.drag_from = None;
+        }
+        let (bg, fg, ring) = (
+            cx.theme().background,
+            cx.theme().foreground,
+            cx.theme().ring,
+        );
         let root = v_flex()
             .size_full()
             .bg(bg)
             .text_color(fg)
+            .when_some(self.focus_handle(), |root, focus| root.track_focus(&focus))
+            .on_key_down(cx.listener(|_, e: &KeyDownEvent, window, cx| {
+                // GPUI keeps a drag going on Esc; drop it without moving anything.
+                if e.keystroke.key == "escape" && cx.stop_active_drag(window) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_drop(cx.listener(|app, paths: &ExternalPaths, _, cx| {
+                app.add_files(paths.paths().to_vec());
+                cx.notify();
+            }))
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_2().border_color(ring))
             .child(board::title_bar(self, cx));
         match self.screen {
-            // The pad grid goes in the placeholder (step 7).
-            Screen::Board => root.children(board::notice(self, cx)).child(div().flex_1()),
+            Screen::Board => root
+                .children(board::notice(self, cx))
+                .child(board::grid(self, window, cx)),
             // The device cards go under the header (step 11).
             Screen::Settings => root.child(
                 h_flex()
@@ -587,6 +627,41 @@ mod tests {
             assert_eq!(app.notice, None);
             assert_eq!(app.notice_link, None);
         });
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_pad_sends_play(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app(d.path());
+        let file = d.path().join("a.wav");
+        std::fs::write(&file, b"").unwrap();
+        app.add_files(vec![file]);
+        let rx = tap_engine(&mut app);
+        let (_view, cx) = open(cx, app);
+        click(cx, "pad-1");
+        assert!(
+            rx.try_iter()
+                .any(|c| matches!(c, EngineCommand::PlayPad(1))),
+            "the click asked the engine to play pad 1"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn empty_board_shows_hint(cx: &mut TestAppContext) {
+        let d = tempfile::tempdir().unwrap();
+        let (_view, cx) = open(cx, app(d.path()));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("pad-1").is_none(), "no pad is drawn");
+        assert!(cx.debug_bounds("empty-hint").is_some(), "the hint is drawn");
+    }
+
+    #[test]
+    fn progress_cases() {
+        let s = Duration::from_secs;
+        assert_eq!(progress(s(1), Some(s(4))), Some(0.25));
+        assert_eq!(progress(s(5), Some(s(4))), Some(1.0));
+        assert_eq!(progress(s(1), None), None);
+        assert_eq!(progress(s(1), Some(s(0))), None);
     }
 
     #[test]
