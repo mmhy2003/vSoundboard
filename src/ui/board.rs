@@ -59,10 +59,7 @@ pub(super) fn title_bar(app: &SoundboardApp, cx: &mut Context<SoundboardApp>) ->
                         .ghost()
                         .label("⚙ Devices")
                         .test_id("devices")
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.screen = Screen::Settings;
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(|app, _, window, cx| app.open_settings(window, cx))),
                 ),
         )
 }

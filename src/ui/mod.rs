@@ -16,10 +16,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use eframe::egui;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, WindowExt, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, AppContext, Context, Div, Entity, ExternalPaths, FocusHandle, InteractiveElement,
@@ -104,6 +103,10 @@ pub struct Widgets {
     /// The bottom bar's Sounds and Mic volume sliders.
     sounds: Entity<SliderState>,
     mic: Entity<SliderState>,
+    /// The Devices screen's Headphones volume slider.
+    monitor: Entity<SliderState>,
+    /// The Devices screen's pickers, while it is open.
+    devices: Option<settings::DeviceSelects>,
 }
 
 /// The volumes a slider sets, besides each pad's own.
@@ -235,11 +238,14 @@ impl SoundboardApp {
         window.focus(&focus, cx);
         let sounds = self.gain_slider(Gain::Sounds, self.config.volumes.sounds, cx);
         let mic = self.gain_slider(Gain::Mic, self.config.volumes.mic, cx);
+        let monitor = self.gain_slider(Gain::Monitor, self.config.volumes.monitor, cx);
         self.widgets = Some(Widgets {
             focus,
             name_input: None,
             sounds,
             mic,
+            monitor,
+            devices: None,
         });
     }
 
@@ -759,25 +765,7 @@ impl Render for SoundboardApp {
                 .children(board::notice(self, cx))
                 .child(board::grid(self, window, cx))
                 .child(bottom_bar::render(self, cx)),
-            // The device cards go under the header (step 11).
-            Screen::Settings => root.child(
-                h_flex()
-                    .px_3()
-                    .py_2()
-                    .gap_3()
-                    .child(
-                        Button::new("back")
-                            .ghost()
-                            .label("← Back")
-                            .test_id("back")
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.screen = Screen::Board;
-                                app.device_lists = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().text_lg().child("Devices")),
-            ),
+            Screen::Settings => root.child(settings::render(self, cx)),
         }
     }
 }
@@ -793,9 +781,17 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (view, cx) = open(cx, app(d.path()));
         click(cx, "devices");
-        cx.update(|_, cx| assert_eq!(view.read(cx).screen, Screen::Settings));
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.screen, Screen::Settings);
+            assert!(app.device_lists.is_some(), "device lists loaded");
+        });
         click(cx, "back");
-        cx.update(|_, cx| assert_eq!(view.read(cx).screen, Screen::Board));
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.screen, Screen::Board);
+            assert!(app.device_lists.is_none(), "device lists dropped");
+        });
     }
 
     #[gpui_kit::test]
