@@ -5,6 +5,7 @@ mod groups;
 mod settings;
 pub mod theme;
 mod update_dialog;
+pub mod window;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
